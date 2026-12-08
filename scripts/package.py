@@ -67,7 +67,7 @@ def main():
     }
     project_files = (
         "LICENSE", "README.md", "CHANGELOG.md", "SECURITY.md", "CONTRIBUTING.md",
-        "CODE_OF_CONDUCT.md", "Cargo.lock",
+        "CODE_OF_CONDUCT.md", "Cargo.lock", "scripts/arena_editor.py",
     )
     for name in project_files:
         files[name] = root / name

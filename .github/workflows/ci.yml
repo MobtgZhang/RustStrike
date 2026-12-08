@@ -28,7 +28,7 @@ jobs:
       - run: cargo test --locked --workspace
       - run: cargo check --locked --workspace
       - name: Verify original maps
-        run: cargo run --locked -p ruststrike-gameplay --example check_arena -- assets/maps/relay-9.toml assets/maps/switchyard.toml assets/maps/furnace-quay.toml
+        run: cargo run --locked -p ruststrike-gameplay --example check_arena -- assets/maps/relay-9.toml assets/maps/switchyard.toml assets/maps/furnace-quay.toml assets/maps/breakwater-terminal.toml assets/examples/lock-garden-v1.toml
       - name: Verify the SDK test environment
         run: cargo run --locked -p ruststrike-api --example online_peer -- --local
       - name: Exercise Vulkan presentation and resize
@@ -39,7 +39,19 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           export VK_LAYER_VALIDATE_SYNC=1
           timeout 60s xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET cargo run --locked -p ruststrike-client -- --mute --validation --smoke-frames 40 --smoke-resize 2>&1 | tee vulkan-smoke.log
-          ! grep -Ei 'VUID-|validation.*unavailable' vulkan-smoke.log
+          rg 'presented 40 frames at 960x600' vulkan-smoke.log
+          ! grep -Ei 'VUID-|validation.*unavailable' vulkan-smoke.log || exit 1
+          for arena in breakwater-terminal furnace-quay; do
+            timeout 60s xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET cargo run --locked -p ruststrike-client -- --mute --validation --preview --map "assets/maps/$arena.toml" --smoke-frames 40 --smoke-resize 2>&1 | tee "vulkan-$arena.log"
+            rg 'presented 40 frames at 960x600' "vulkan-$arena.log"
+            ! grep -Ei 'VUID-|validation.*unavailable' "vulkan-$arena.log" || exit 1
+          done
+          for failure in device surface; do
+            timeout 60s xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET cargo run --locked -p ruststrike-client -- --mute --validation --preview --map assets/examples/lock-garden-v1.toml --smoke-frames 40 --smoke-resize --smoke-recover "$failure" 2>&1 | tee "vulkan-$failure.log"
+            rg 'recreating Vulkan renderer' "vulkan-$failure.log"
+            rg 'presented 40 frames at 960x600' "vulkan-$failure.log"
+            ! rg -i 'VUID-|validation.*unavailable' "vulkan-$failure.log" || exit 1
+          done
   dependency-audit:
     runs-on: ubuntu-24.04
     steps:

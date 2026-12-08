@@ -2,20 +2,27 @@ import argparse
 import csv
 import filecmp
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 import tarfile
 import tempfile
 
 
-def verify(archive_path, repeated_path):
+INCOMPLETE_MACOS_NOTICES = {"block-0.1.6", "dispatch-0.2.0", "malloc_buf-0.0.6"}
+EXCLUDED = {"plan.md", "push.sh", "reports", "target", "__pycache__"}
+
+
+def verify(archive_path, repeated_path, vulkan=False, allow_macos_notice_gaps=False):
     if not filecmp.cmp(archive_path, repeated_path, shallow=False):
         raise RuntimeError("the two package archives differ")
 
     with tempfile.TemporaryDirectory(prefix="ruststrike-package-") as directory:
         root = Path(directory)
         with tarfile.open(archive_path, "r:gz") as archive:
+            for entry in archive.getmembers():
+                if EXCLUDED.intersection(PurePosixPath(entry.name).parts):
+                    raise RuntimeError(f"unexpected package member: {entry.name}")
             archive.extractall(root, filter="data")
 
         with (root / "THIRD_PARTY.tsv").open(encoding="utf-8", newline="") as manifest:
@@ -31,7 +38,7 @@ def verify(archive_path, repeated_path):
             for notice in filter(None, files.split(", ")):
                 if not (root / "third-party" / package / notice).is_file():
                     raise RuntimeError(f"missing packaged notice for {package}: {notice}")
-        exceptions = {"block-0.1.6", "dispatch-0.2.0", "malloc_buf-0.0.6"} if sys.platform == "darwin" else set()
+        exceptions = INCOMPLETE_MACOS_NOTICES if sys.platform == "darwin" and allow_macos_notice_gaps else set()
         if unverified - exceptions:
             raise RuntimeError(f"dependencies missing notices: {', '.join(sorted(unverified - exceptions))}")
         if unverified:
@@ -41,6 +48,26 @@ def verify(archive_path, repeated_path):
         client = root / f"ruststrike-client{suffix}"
         server = root / f"ruststrike-server{suffix}"
         subprocess.run([client, "--version"], cwd=root, check=True, timeout=20)
+        editor = root / "scripts/arena_editor.py"
+        compile(editor.read_bytes(), str(editor), "exec")
+        example = "assets/examples/lock-garden-v1.toml"
+        for map_path in ("relay-9", "switchyard", "furnace-quay", "breakwater-terminal"):
+            subprocess.run([client, "--check-content", "--map", f"assets/maps/{map_path}.toml"],
+                           cwd=root, check=True, timeout=20)
+        subprocess.run([client, "--check-content", "--map", example], cwd=root, check=True, timeout=20)
+        if vulkan:
+            smoke = subprocess.run(
+                [client, "--map", example, "--preview", "--mute", "--validation",
+                 "--smoke-frames", "40", "--smoke-resize", "--smoke-recover", "surface"],
+                cwd=root, timeout=60, capture_output=True, text=True,
+            )
+            output = smoke.stdout + smoke.stderr
+            print(output, end="")
+            if (smoke.returncode or "VUID-" in output
+                    or "validation" in output.lower() and "unavailable" in output.lower()
+                    or "presented 40 frames at 960x600" not in output
+                    or "recreating Vulkan renderer" not in output):
+                raise RuntimeError("the extracted Vulkan client did not pass presentation and recovery")
         subprocess.run([server, "--check-config", "--config", "configs/server.toml", "--map",
                         "assets/maps/switchyard.toml", "--record", "preflight.jsonl"],
                        cwd=root, check=True, timeout=20)
@@ -59,8 +86,10 @@ def main():
     parser = argparse.ArgumentParser(description="Verify reproducible RustStrike archives and smoke-test the extracted binaries")
     parser.add_argument("archive", type=Path)
     parser.add_argument("repeated_archive", type=Path)
+    parser.add_argument("--vulkan", action="store_true", help="Exercise the extracted Vulkan client on the current display")
+    parser.add_argument("--allow-macos-notice-gaps", action="store_true", help="Allow known notice gaps for local macOS candidates")
     args = parser.parse_args()
-    verify(args.archive, args.repeated_archive)
+    verify(args.archive, args.repeated_archive, args.vulkan, args.allow_macos_notice_gaps)
     print("Package verification passed")
 
 

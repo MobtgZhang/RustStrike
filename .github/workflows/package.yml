@@ -25,20 +25,31 @@ jobs:
         with:
           python-version: '3.12'
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - name: Install ALSA headers
+      - name: Install Linux runtime dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev
+          sudo apt-get install -y libasound2-dev libvulkan1 mesa-vulkan-drivers vulkan-validationlayers xvfb xauth
       - run: cargo build --release --locked --workspace
       - run: python scripts/package.py ${{ matrix.platform }}
       - run: python scripts/package.py ${{ matrix.platform }} --output repeated.tar.gz
-      - run: python scripts/verify_package.py ruststrike-${{ matrix.platform }}.tar.gz repeated.tar.gz
+      - name: Verify Linux archive and Vulkan launch
+        if: runner.os == 'Linux'
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          export VK_LAYER_VALIDATE_SYNC=1
+          xvfb-run -a python scripts/verify_package.py ruststrike-${{ matrix.platform }}.tar.gz repeated.tar.gz --vulkan
+      - name: Verify Windows archive
+        if: runner.os == 'Windows'
+        run: python scripts/verify_package.py ruststrike-${{ matrix.platform }}.tar.gz repeated.tar.gz
+      - name: Verify macOS candidate archive
+        if: runner.os == 'macOS'
+        run: python scripts/verify_package.py ruststrike-${{ matrix.platform }}.tar.gz repeated.tar.gz --allow-macos-notice-gaps
       - name: Verify eight concurrent players
         if: runner.os == 'Linux'
         run: python scripts/verify_load.py target/release/ruststrike-server
       - uses: actions/upload-artifact@v4
         with:
-          name: ruststrike-${{ matrix.platform }}
+          name: ruststrike-candidate-${{ matrix.platform }}
           path: ruststrike-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
