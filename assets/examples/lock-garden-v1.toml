@@ -1,0 +1,37 @@
+version = 1
+name = "Lock Garden"
+bounds = { min = [-26.0, 0.0, -20.0], max = [26.0, 10.0, 20.0] }
+floor_material = "asphalt"
+training_target = [0.0, 0.0, 5.0]
+
+[[spawns]]
+position = [-6.0, 0.0, 15.0]
+yaw = 0.0
+team = "Aqua"
+
+[[spawns]]
+position = [6.0, 0.0, -15.0]
+yaw = 3.14159265
+team = "Amber"
+
+[[solids]]
+bounds = { min = [-10.0, 0.0, -2.0], max = [10.0, 2.4, 2.0] }
+material = "brick"
+
+[[solids]]
+bounds = { min = [11.0, 0.0, 8.0], max = [15.0, 1.2, 14.0] }
+material = "steel"
+
+[[ramps]]
+bounds = { min = [7.0, 0.0, 8.0], max = [11.0, 1.2, 14.0] }
+material = "ceramic"
+rises = "pos_x"
+
+[operation]
+mode = "relays"
+time_limit_seconds = 180
+relays = [
+    { label = "WEST LOCK", position = [-17.0, 0.0, -7.0], radius = 2.0, hold_seconds = 2 },
+    { label = "EAST LOCK", position = [17.0, 0.0, -7.0], radius = 2.0, hold_seconds = 2 },
+]
+extraction = { label = "GARDEN EXIT", position = [0.0, 0.0, 16.0], radius = 2.0, hold_seconds = 2 }

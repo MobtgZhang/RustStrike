@@ -28,9 +28,27 @@ cargo run --locked -p ruststrike-gameplay --example check_arena -- assets/maps/b
 cargo run --locked -p ruststrike-client -- --map assets/maps/breakwater-terminal.toml --bots 4 --seed 4
 ```
 
+## Editor Workflow
+
+Install Python 3.11 or later with Tk support (`python3-tk` on Ubuntu). Build the client, then open the version 1 Lock Garden example. From an extracted archive, pass `./ruststrike-client` or `ruststrike-client.exe` as the executable path.
+
+```sh
+cargo build --locked -p ruststrike-client
+python3 scripts/arena_editor.py --client target/debug/ruststrike-client
+```
+
+1. Select **New from example** or open an existing arena. Use **Save as** to keep an independent copy. The editor preserves the TOML source and reads it back into the floor plan after edits.
+2. Select **Solid** or **Ramp**, choose the material and height, and drag in the floor plan. Select a team start and click to place it. The tools snap to quarter-unit X/Z coordinates and use the specified base Y. Edit or remove an existing entry in the source pane. Use the source pane's undo and redo for both drawing and typing.
+3. Use **Validate** to check geometry, team starts, navigation, and matching landmark placements. Check the game diagnostics for supported positions, nearby geometry, and the specified site or spawn when a check fails. The versioned example includes both team starts, cover, a ramp, and an operation to customize.
+4. Open **Vulkan preview** and cycle through viewpoints with the arrow keys. Use **Playtest** to walk the map. All three actions use the current draft. Save the TOML and distribute the exact bytes used during testing.
+
+Use the source pane to set patrols, signs, pipes, or an `[operation]` table. Built-in Furnace Quay's mission is attached to the original map bytes. If you derive a new map from Furnace Quay, add your own `[operation]` table with sites suited to the revised layout. Supply `--content YOUR_CATALOG.toml` to the editor or client for a visual catalog. The catalog matches exact map fingerprints, so update its reference after saving an arena change. [Landmark format](landmarks-v1.md)
+
+Keep the arena, landmark catalog, and operator resource versions explicit. Use a new version for incompatible schema changes. Assign each original or licensed asset a credit, license and source, and include those records when sharing the map. The Lock Garden example is original RustStrike content distributed under the project MIT license.
+
 ## Offline Operation
 
-An optional `[operation]` table adds a timed mission to the offline client. Set `time_limit_seconds` to 30–1800 and provide exactly two `relays` and one `extraction` site. Each site has an uppercase `label` of up to 16 characters, a supported feet `position`, a `radius` of 1–4 units, and a `hold_seconds` value of 1–15. The total hold time must fit inside the time limit. Leave the full ring on a flat surface with clear approaches. Both relay sites are available at the start. Extraction opens after both relays are online. The map checker verifies each site is reachable on foot from the Aqua yard.
+An optional `[operation]` table adds a timed mission to the offline client. Set `time_limit_seconds` to 30–1800 and provide exactly two `relays` entries and one `extraction` site. Each site has an uppercase `label` of up to 16 characters, a supported feet `position`, a `radius` of 1–4 units, and a `hold_seconds` value of 1–15. The total hold time must fit inside the time limit. Leave the full ring on a flat surface with clear approaches. Use `mode = "relays"` (default) to activate both sites and keep them active through respawns. Use `mode = "retrieval"` for a choice of one sample site and extraction with a surviving carrier. The map checker verifies each site is reachable on foot from the Aqua yard.
 
 The player must stand on the correct level with a clear line to the center of the ring and hold the interaction key until the bar fills. Damage cancels the current hold. The timer continues through respawns, and `F5` resets the operation. Use `--skirmish` to play frags on maps with an operation. Maps without the table open in skirmish mode.
 
