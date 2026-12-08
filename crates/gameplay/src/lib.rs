@@ -12,6 +12,6 @@ pub use arena::{
 };
 pub use game::{DEFAULT_SEED, Game, MatchRules};
 pub use movement::simulate_motion;
-pub use operation::{ObjectiveSite, Operation, OperationStatus, OperationView};
+pub use operation::{ObjectiveSite, Operation, OperationMode, OperationStatus, OperationView};
 pub use ruststrike_core::*;
-pub use skirmish::Skirmish;
+pub use skirmish::{Difficulty, Skirmish};

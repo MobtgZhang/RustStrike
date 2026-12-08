@@ -6,7 +6,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use ruststrike_core::{PlayerId, PlayerInput, TICK_HZ, Team, Tick};
+use ruststrike_core::{
+    PlayerId, PlayerInput, RelayObjective, RoundPhase, RoundState, TICK_HZ, Team, Tick,
+};
 use ruststrike_gameplay::{Arena, DEFAULT_SEED, Game, MatchRules};
 use serde::Serialize;
 
@@ -26,6 +28,8 @@ const ACCEPT_BATCH: usize = 4;
 const TICK_INTERVAL: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(TICK_HZ as u64));
 const CONTROL_HOLD_TICKS: Tick = TICK_HZ as Tick / 4;
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
+const TICK_BUCKET_MICROS: u64 = 100;
+const TICK_BUCKET_COUNT: usize = 200;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -85,10 +89,14 @@ impl Default for ServerConfig {
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct ServerMetrics {
+    pub map_fingerprint: String,
     pub ticks: u64,
     pub tick_overruns: u64,
     pub schedule_resets: u64,
     pub max_tick_duration: Duration,
+    pub tick_work_p50: Duration,
+    pub tick_work_p95: Duration,
+    pub tick_work_p99: Duration,
     pub max_tick_lateness: Duration,
     pub connections_accepted: u64,
     pub connections_rejected: u64,
@@ -111,6 +119,9 @@ pub struct ServerMetrics {
     pub bytes_written: u64,
     pub max_snapshot_bytes: usize,
     pub players: BTreeMap<PlayerId, PlayerTraffic>,
+    pub round: Option<RoundState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayObjective>,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -130,6 +141,7 @@ pub struct DedicatedServer {
     sessions: BTreeMap<PlayerId, Session>,
     peers: VecDeque<Peer>,
     metrics: ServerMetrics,
+    tick_work: [u64; TICK_BUCKET_COUNT],
 }
 
 impl DedicatedServer {
@@ -142,10 +154,7 @@ impl DedicatedServer {
             mode: config.mode,
             rules: config.rules,
             supported_roles: vec!["player".into()],
-            max_players: Team::ALL
-                .into_iter()
-                .map(|team| arena.team_spawns(team).count())
-                .sum(),
+            max_players: capacity(&arena, config.rules),
             max_connections: MAX_CONNECTIONS,
             max_client_frame_bytes: CLIENT_FRAME_LIMIT,
             max_server_frame_bytes: SERVER_FRAME_LIMIT,
@@ -159,12 +168,16 @@ impl DedicatedServer {
         Ok(Self {
             listener,
             config,
+            metrics: ServerMetrics {
+                map_fingerprint: capabilities.map_fingerprint.clone(),
+                ..ServerMetrics::default()
+            },
+            tick_work: [0; TICK_BUCKET_COUNT],
             capabilities,
             game,
             recorder: None,
             sessions: BTreeMap::new(),
             peers: VecDeque::with_capacity(MAX_CONNECTIONS),
-            metrics: ServerMetrics::default(),
         })
     }
 
@@ -194,24 +207,80 @@ impl DedicatedServer {
         mut self,
         shutdown: &AtomicBool,
         tick_limit: Option<Tick>,
-        mut report: impl FnMut(&ServerMetrics),
+        report: impl FnMut(&ServerMetrics),
     ) -> Result<ServerMetrics> {
-        let result = self.run_loop(shutdown, tick_limit, &mut report);
+        self.run_map(shutdown, tick_limit, false, report)
+            .map(|(metrics, _)| metrics)
+    }
+
+    /// Runs one arena and optionally returns when a match has a winner. Finishes the current recording.
+    pub fn run_map(
+        &mut self,
+        shutdown: &AtomicBool,
+        tick_limit: Option<Tick>,
+        stop_at_match_end: bool,
+        mut report: impl FnMut(&ServerMetrics),
+    ) -> Result<(ServerMetrics, bool)> {
+        let result = self.run_loop(shutdown, tick_limit, stop_at_match_end, &mut report);
         if result.is_ok() {
             self.drain();
         }
         let finished = self.recorder.take().map(ReplayRecorder::finish).transpose();
-        result?;
+        let match_completed = result?;
         finished.context("finish server replay")?;
-        Ok(self.metrics)
+        self.update_tick_percentiles();
+        Ok((self.metrics.clone(), match_completed))
+    }
+
+    /// Replaces the completed arena on the existing listener. Clients join a new session.
+    pub fn rotate_to(&mut self, arena: Arena) -> Result<()> {
+        ensure!(
+            self.game.round().phase == RoundPhase::Finished && self.recorder.is_none(),
+            "finish the map and its recording before rotating"
+        );
+        let game = Game::with_rules(arena, self.config.rules, self.config.seed)?;
+        self.capabilities.map_fingerprint = game.arena().fingerprint();
+        self.capabilities.max_players = capacity(game.arena(), self.config.rules);
+        self.peers.clear();
+        self.sessions.clear();
+        self.metrics = ServerMetrics {
+            map_fingerprint: self.capabilities.map_fingerprint.clone(),
+            ..ServerMetrics::default()
+        };
+        self.tick_work.fill(0);
+        self.game = game;
+        Ok(())
+    }
+
+    fn update_tick_percentiles(&mut self) {
+        let sample_count = self.metrics.ticks;
+        let upper_bound = |percentile: u128| {
+            if sample_count == 0 {
+                return Duration::ZERO;
+            }
+            let rank = (u128::from(sample_count) * percentile).div_ceil(100);
+            let mut cumulative = 0;
+            for (bucket, count) in self.tick_work[..TICK_BUCKET_COUNT - 1].iter().enumerate() {
+                cumulative += u128::from(*count);
+                if cumulative >= rank {
+                    return Duration::from_micros((bucket as u64 + 1) * TICK_BUCKET_MICROS)
+                        .min(self.metrics.max_tick_duration);
+                }
+            }
+            self.metrics.max_tick_duration
+        };
+        self.metrics.tick_work_p50 = upper_bound(50);
+        self.metrics.tick_work_p95 = upper_bound(95);
+        self.metrics.tick_work_p99 = upper_bound(99);
     }
 
     fn run_loop(
         &mut self,
         shutdown: &AtomicBool,
         tick_limit: Option<Tick>,
+        stop_at_match_end: bool,
         report: &mut impl FnMut(&ServerMetrics),
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut deadline = Instant::now() + TICK_INTERVAL;
         let report_interval = Duration::from_secs(5);
         let mut next_report = Instant::now() + report_interval;
@@ -223,8 +292,14 @@ impl DedicatedServer {
                 self.metrics.max_tick_lateness = self.metrics.max_tick_lateness.max(now - deadline);
                 self.tick()?;
                 let elapsed = now.elapsed();
+                let bucket = (elapsed.as_micros() / u128::from(TICK_BUCKET_MICROS))
+                    .min((TICK_BUCKET_COUNT - 1) as u128) as usize;
+                self.tick_work[bucket] += 1;
                 self.metrics.max_tick_duration = self.metrics.max_tick_duration.max(elapsed);
                 self.metrics.tick_overruns += u64::from(elapsed > TICK_INTERVAL);
+                if stop_at_match_end && self.game.round().phase == RoundPhase::Finished {
+                    return Ok(true);
+                }
                 deadline += TICK_INTERVAL;
                 if Instant::now().saturating_duration_since(deadline) >= TICK_INTERVAL * 4 {
                     self.metrics.schedule_resets += 1;
@@ -237,6 +312,7 @@ impl DedicatedServer {
             self.accept(now)?;
             self.poll_peers(deadline.min(now + POLL_INTERVAL))?;
             if now >= next_report {
+                self.update_tick_percentiles();
                 report(&self.metrics);
                 next_report = now + report_interval;
             }
@@ -246,7 +322,7 @@ impl DedicatedServer {
                     .saturating_duration_since(Instant::now()),
             );
         }
-        Ok(())
+        Ok(false)
     }
 
     fn accept(&mut self, now: Instant) -> Result<()> {
@@ -288,6 +364,11 @@ impl DedicatedServer {
             } else if let PeerState::Playing(id) = peer.state {
                 if let Some(session) = self.sessions.get_mut(&id) {
                     session.detach(now);
+                    if self.game.set_relay_presence(id, false)
+                        && let Some(recorder) = &self.recorder
+                    {
+                        recorder.record_relay_presence(id, false)?;
+                    }
                 }
             }
         }
@@ -432,6 +513,11 @@ impl DedicatedServer {
                 return Ok(());
             }
             self.metrics.players_rejoined += 1;
+            if self.game.set_relay_presence(id, true)
+                && let Some(recorder) = &self.recorder
+            {
+                recorder.record_relay_presence(id, true)?;
+            }
             (id, session)
         } else {
             let Some(id) = self.game.join() else {
@@ -494,6 +580,8 @@ impl DedicatedServer {
             recorder.record_tick(&inputs, &events, &self.game)?;
         }
         self.metrics.ticks += 1;
+        self.metrics.round = Some(self.game.round());
+        self.metrics.relay = self.game.relay();
 
         for peer in &mut self.peers {
             let PeerState::Playing(id) = peer.state else {
@@ -578,6 +666,16 @@ impl DedicatedServer {
         }
         self.peers.clear();
     }
+}
+
+fn capacity(arena: &Arena, rules: MatchRules) -> usize {
+    if rules.cooperative {
+        return arena.team_spawns(Team::Aqua).count();
+    }
+    Team::ALL
+        .into_iter()
+        .map(|team| arena.team_spawns(team).count())
+        .sum()
 }
 
 struct Session {
@@ -716,6 +814,49 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_updates_capacity_and_fingerprint_on_the_same_listener() -> Result<()> {
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse()?,
+            rules: MatchRules {
+                relay_control: true,
+                warmup_ticks: 1,
+                round_ticks: 60,
+                score_limit: 1,
+                ..MatchRules::default()
+            },
+            ..ServerConfig::default()
+        };
+        let mut server = DedicatedServer::bind(config, Arena::breakwater_terminal())?;
+        let address = server.local_addr()?;
+        let original = server.capabilities().map_fingerprint.clone();
+        assert!(server.rotate_to(Arena::breakwater_terminal()).is_err());
+        server.game.join().unwrap();
+        server.game.join().unwrap();
+        let (metrics, completed) =
+            server.run_map(&AtomicBool::new(false), Some(65), true, |_| {})?;
+        assert!(completed);
+        assert_eq!(metrics.ticks, 62);
+        assert!(Duration::ZERO < metrics.tick_work_p50);
+        assert!(metrics.tick_work_p50 <= metrics.tick_work_p95);
+        assert!(metrics.tick_work_p95 <= metrics.tick_work_p99);
+        assert!(metrics.tick_work_p99 <= metrics.max_tick_duration);
+        let map = include_str!("../../../../assets/maps/breakwater-terminal.toml").replacen(
+            "Breakwater Terminal",
+            "Breakwater Rotation",
+            1,
+        );
+        server.rotate_to(Arena::parse(&map)?)?;
+        assert_eq!(server.local_addr()?, address);
+        assert_ne!(server.capabilities().map_fingerprint, original);
+        assert_eq!(server.capabilities().max_players, 16);
+        assert_eq!(server.game.round().scores, [0; 2]);
+        assert_eq!(server.game.player_count(), 0);
+        assert_eq!(server.metrics.tick_work_p99, Duration::ZERO);
+        assert_eq!(server.tick_work.iter().sum::<u64>(), 0);
+        Ok(())
+    }
 
     #[test]
     fn authoritative_game_starts_with_the_configured_rules_and_seed() {

@@ -17,6 +17,21 @@ use serde::{Deserialize, Serialize};
 use crate::OfflineSession;
 
 const FORMAT_VERSION: u16 = 1;
+const RELAY_FORMAT_VERSION: u16 = 2;
+const REQUISITION_FORMAT_VERSION: u16 = 3;
+const COOPERATIVE_FORMAT_VERSION: u16 = 4;
+
+fn format_for(rules: MatchRules) -> u16 {
+    if rules.cooperative {
+        COOPERATIVE_FORMAT_VERSION
+    } else if rules.requisition {
+        REQUISITION_FORMAT_VERSION
+    } else if rules.relay_control {
+        RELAY_FORMAT_VERSION
+    } else {
+        FORMAT_VERSION
+    }
+}
 const CHECKPOINT_INTERVAL: Tick = 600;
 const MAX_LINE_BYTES: u64 = 128 * 1024;
 const MAX_REPLAY_BYTES: u64 = 64 * 1024 * 1024;
@@ -40,6 +55,10 @@ enum Record {
     },
     Leave {
         player: PlayerId,
+    },
+    RelayPresence {
+        player: PlayerId,
+        present: bool,
     },
     Tick {
         tick: Tick,
@@ -130,7 +149,7 @@ impl ReplayRecorder {
             wait_for_writer,
         };
         recorder.enqueue(Record::Header {
-            format: FORMAT_VERSION,
+            format: format_for(rules),
             rules_version: RULES_VERSION,
             tick_hz: TICK_HZ,
             map: arena.fingerprint(),
@@ -154,6 +173,10 @@ impl ReplayRecorder {
     }
     pub fn record_leave(&self, player: PlayerId) -> Result<()> {
         self.enqueue(Record::Leave { player })
+    }
+
+    pub(crate) fn record_relay_presence(&self, player: PlayerId, present: bool) -> Result<()> {
+        self.enqueue(Record::RelayPresence { player, present })
     }
 
     pub fn record_tick(
@@ -244,7 +267,7 @@ impl Replay {
             bail!("missing replay header")
         };
         ensure!(
-            format == FORMAT_VERSION && rules_version == RULES_VERSION && tick_hz == TICK_HZ,
+            format == format_for(rules) && rules_version == RULES_VERSION && tick_hz == TICK_HZ,
             "unsupported replay version"
         );
         ensure!(
@@ -355,6 +378,12 @@ fn read_record(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<Option<R
 
 fn apply(game: &mut Game, record: &Record, verify: bool) -> Result<Vec<GameEvent>> {
     match record {
+        Record::RelayPresence { player, present } => {
+            ensure!(
+                game.set_relay_presence(*player, *present),
+                "invalid replay presence for {player}"
+            );
+        }
         Record::Join { player, target } => {
             let joined = if *target {
                 game.join_target()

@@ -7,9 +7,19 @@ use crate::{Arena, PlayerState, TICK_HZ, Tick, movement::support};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Operation {
+    #[serde(default)]
+    pub mode: OperationMode,
     pub time_limit_seconds: u16,
     pub relays: [ObjectiveSite; 2],
     pub extraction: ObjectiveSite,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationMode {
+    #[default]
+    Relays,
+    Retrieval,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -22,8 +32,23 @@ pub struct ObjectiveSite {
 }
 
 impl Operation {
-    pub fn sites(&self) -> impl Iterator<Item = &ObjectiveSite> {
+    pub fn sites(&self) -> impl Iterator<Item = &ObjectiveSite> + Clone {
         self.relays.iter().chain(std::iter::once(&self.extraction))
+    }
+
+    pub fn extraction_open(&self, completed: [bool; 2]) -> bool {
+        match self.mode {
+            OperationMode::Relays => completed == [true; 2],
+            OperationMode::Retrieval => completed.contains(&true),
+        }
+    }
+
+    pub fn site_available(&self, index: usize, completed: [bool; 2]) -> bool {
+        let open = self.extraction_open(completed);
+        match completed.get(index) {
+            Some(done) => !open && !done,
+            None => open,
+        }
     }
 
     pub(crate) fn validate(&self, arena: &Arena) -> Result<()> {
@@ -71,7 +96,7 @@ impl Operation {
 }
 
 impl ObjectiveSite {
-    fn contains(&self, arena: &Arena, player: PlayerState) -> bool {
+    pub(crate) fn contains(&self, arena: &Arena, player: PlayerState) -> bool {
         let feet = player.motion.position;
         let offset = self.position - feet;
         if !player.alive()
@@ -86,7 +111,7 @@ impl ObjectiveSite {
             || arena.cast(feet + Vec3::Y * 0.55, offset / distance, distance) >= distance
     }
 
-    fn hold_ticks(&self) -> Tick {
+    pub fn hold_ticks(&self) -> Tick {
         Tick::from(self.hold_seconds) * Tick::from(TICK_HZ)
     }
 }
@@ -107,6 +132,7 @@ pub struct OperationView<'map> {
     pub ticks_left: Tick,
     pub nearby_site: Option<usize>,
     pub progress: f32,
+    pub contested: bool,
 }
 
 #[derive(Default)]
@@ -115,6 +141,7 @@ pub(crate) struct OperationState {
     active_relays: [bool; 2],
     nearby_site: Option<usize>,
     held_ticks: Tick,
+    contested: bool,
 }
 
 impl OperationState {
@@ -138,6 +165,7 @@ impl OperationState {
             ticks_left: Self::ticks_left(briefing, tick),
             nearby_site: self.nearby_site,
             progress,
+            contested: self.contested,
         }
     }
 
@@ -148,24 +176,29 @@ impl OperationState {
         player: PlayerState,
         interact: bool,
         hurt: bool,
+        opponents: impl Iterator<Item = PlayerState>,
     ) {
         let briefing = arena.operation().expect("operation enabled");
-        let extraction_open = self.active_relays == [true; 2];
+        if briefing.mode == OperationMode::Retrieval && !player.alive() {
+            self.active_relays = [false; 2];
+        }
         let nearby = briefing.sites().enumerate().find(|&(index, site)| {
-            let available = self
-                .active_relays
-                .get(index)
-                .map_or(extraction_open, |done| !done);
-            available && site.contains(arena, player)
+            briefing.site_available(index, self.active_relays) && site.contains(arena, player)
+        });
+        self.contested = nearby.is_some_and(|(_, site)| {
+            opponents
+                .filter(|other| other.team != player.team)
+                .any(|other| site.contains(arena, other))
         });
         let site_index = nearby.map(|(index, _)| index);
-        if site_index != self.nearby_site || hurt || !interact {
+        if site_index != self.nearby_site || hurt || !interact || self.contested {
             self.held_ticks = 0;
         }
         self.nearby_site = site_index;
         if let Some((index, site)) = nearby
             && interact
             && !hurt
+            && !self.contested
         {
             self.held_ticks += 1;
             if self.held_ticks == site.hold_ticks() {

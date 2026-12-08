@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use log::info;
 use ruststrike_api::ReplayRecorder;
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
     name = "ruststrike-server",
     version,
     about = "Run the headless RustStrike dedicated server",
-    after_help = "TOML keys: listen, map, record, ticks, metrics, mode, player_token, seed, handshake_timeout_ms, idle_timeout_ms, rejoin_window_ms, rule_mod. The [rules] table accepts warmup_ticks, round_ticks, between_ticks, and score_limit. Relative paths in TOML resolve from the configuration file.\n\nModes are public (default) and private. Private mode requires a shared player_token. Restrict the config file's OS permissions to the operator. Discovery is open in both modes. The service uses plaintext TCP for loopback or trusted LANs, and anyone who can observe its traffic can reuse the credentials. There is no remote administration interface."
+    after_help = "TOML keys include map, rotation, record, and metrics. The [rules] table accepts warmup_ticks, round_ticks, between_ticks, score_limit, relay_control, requisition, and cooperative. Relative paths in TOML resolve from the configuration file. The optional rotation list adds maps after the starting map.\n\nPrivate mode requires a shared player_token. Restrict the config file's OS permissions to the operator. Discovery is open in both modes. The service uses plaintext TCP for loopback or trusted LANs, and anyone who can observe its traffic can reuse the credentials."
 )]
 struct Options {
     #[arg(
@@ -41,6 +41,15 @@ struct Options {
         help = "Load an arena instead of the bundled map"
     )]
     map: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Play relay control on an arena with operation relay sites"
+    )]
+    relay_control: bool,
+    #[arg(long, help = "Enable round requisition and equipment credits")]
+    requisition: bool,
+    #[arg(long, help = "Play synchronized cooperative calibration")]
+    cooperative: bool,
     #[arg(
         long,
         value_name = "PATH",
@@ -66,6 +75,7 @@ struct Options {
 struct ServerFile {
     listen: Option<SocketAddr>,
     map: Option<PathBuf>,
+    rotation: Vec<PathBuf>,
     record: Option<PathBuf>,
     ticks: Option<u64>,
     metrics: Option<PathBuf>,
@@ -86,6 +96,9 @@ struct RuleOverrides {
     round_ticks: Option<u64>,
     between_ticks: Option<u64>,
     score_limit: Option<u8>,
+    relay_control: bool,
+    requisition: bool,
+    cooperative: bool,
 }
 
 impl ServerFile {
@@ -116,6 +129,7 @@ impl ServerFile {
             ]
             .into_iter()
             .flatten()
+            .chain(file.rotation.iter_mut())
             {
                 if local_path.is_relative() {
                     *local_path = parent.join(&*local_path);
@@ -143,6 +157,9 @@ impl ServerFile {
                     .between_ticks
                     .unwrap_or(defaults.rules.between_ticks),
                 score_limit: self.rules.score_limit.unwrap_or(defaults.rules.score_limit),
+                relay_control: self.rules.relay_control,
+                requisition: self.rules.requisition,
+                cooperative: self.rules.cooperative,
             },
             handshake_timeout: self
                 .handshake_timeout_ms
@@ -230,12 +247,33 @@ fn main() -> Result<()> {
         }
         None => Arena::bundled(),
     };
+    ensure!(
+        file.rotation.len() <= 15,
+        "map rotation may contain at most 15 additional arenas"
+    );
+    let mut arenas = vec![arena];
+    for path in file.rotation {
+        arenas.push(Arena::load(&path)?);
+    }
+    config.rules.relay_control |= options.relay_control;
+    config.rules.requisition |= options.requisition;
+    config.rules.cooperative |= options.cooperative;
+    if config.rules.requisition && file.rules.warmup_ticks.is_none() {
+        config.rules.warmup_ticks = 8 * u64::from(ruststrike_core::TICK_HZ);
+    }
+    for arena in &arenas {
+        config
+            .rules
+            .validate_arena(arena)
+            .with_context(|| format!("validate rules for {}", arena.name()))?;
+    }
     if options.check_config {
         println!(
-            "Valid configuration for {} ({:?}, map {}, score limit {})",
+            "Valid configuration for {} ({:?}, initial map {}, {} arena(s), score limit {})",
             config.listen,
             config.mode,
-            arena.fingerprint(),
+            arenas[0].fingerprint(),
+            arenas.len(),
             config.rules.score_limit,
         );
         return Ok(());
@@ -245,14 +283,10 @@ fn main() -> Result<()> {
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))
         .context("install Ctrl-C handler")?;
     let (rules, seed) = (config.rules, config.seed);
-    let mut server = DedicatedServer::bind(config, arena.clone())?;
+    let mut server = DedicatedServer::bind(config, arenas[0].clone())?;
     let metrics_path = options.metrics.or(file.metrics);
     let mut reporter = MetricsReporter::start(metrics_path.as_deref())?;
-    if let Some(path) = options.record.or(file.record) {
-        server = server.with_recorder(ReplayRecorder::create_with_rules(
-            &path, &arena, rules, seed,
-        )?);
-    }
+    let record = options.record.or(file.record);
     let capabilities = server.capabilities();
     eprintln!(
         "Listening on {} at {} Hz ({:?}, protocol {}, map {})",
@@ -262,9 +296,30 @@ fn main() -> Result<()> {
         capabilities.protocol_version,
         capabilities.map_fingerprint,
     );
-    let metrics = server.run_with_metrics(&shutdown, options.ticks.or(file.ticks), |metrics| {
-        reporter.report(metrics.clone());
-    })?;
+    let mut ticks = options.ticks.or(file.ticks);
+    let mut leg = 0_usize;
+    let metrics = loop {
+        let arena = &arenas[leg % arenas.len()];
+        if let Some(path) = &record {
+            let path = rotation_record_path(path, leg)?;
+            server = server.with_recorder(ReplayRecorder::create_with_rules(
+                &path, arena, rules, seed,
+            )?);
+        }
+        let (metrics, completed) =
+            server.run_map(&shutdown, ticks, arenas.len() > 1, |sample| {
+                reporter.report(sample.clone());
+            })?;
+        ticks = ticks.map(|remaining| remaining.saturating_sub(metrics.ticks));
+        if !completed || ticks == Some(0) || shutdown.load(Ordering::Relaxed) {
+            break metrics;
+        }
+        reporter.report(metrics);
+        leg += 1;
+        let next = &arenas[leg % arenas.len()];
+        server.rotate_to(next.clone())?;
+        eprintln!("Rotated to {} (map {})", next.name(), next.fingerprint());
+    };
     reporter
         .finish(metrics)
         .with_context(|| match metrics_path {
@@ -273,6 +328,18 @@ fn main() -> Result<()> {
         })?;
     eprintln!("Server stopped");
     Ok(())
+}
+
+fn rotation_record_path(path: &Path, leg: usize) -> Result<PathBuf> {
+    if leg == 0 {
+        return Ok(path.to_owned());
+    }
+    let mut name = path
+        .file_name()
+        .context("record path needs a filename")?
+        .to_os_string();
+    name.push(format!(".{leg:04}.jsonl"));
+    Ok(path.with_file_name(name))
 }
 
 #[derive(Serialize)]

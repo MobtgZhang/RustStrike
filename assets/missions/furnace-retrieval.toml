@@ -1,0 +1,7 @@
+mode = "retrieval"
+time_limit_seconds = 180
+relays = [
+    { label = "PUMP CANISTER", position = [-13.8, 0.0, -8.4], radius = 1.8, hold_seconds = 3 },
+    { label = "CATWALK SAMPLE", position = [12.5, 3.1, 0.0], radius = 1.6, hold_seconds = 2 },
+]
+extraction = { label = "QUAY GATE", position = [-2.0, 0.0, 19.6], radius = 1.8, hold_seconds = 4 }

@@ -9,6 +9,8 @@ use crate::{Arena, Bounds, Spawn, simulate_motion};
 
 pub const DEFAULT_SEED: u64 = 0x3987_4e6d_2370_0001;
 const VIEW_DISTANCE: f32 = 90.0;
+const INITIAL_CREDITS: u16 = 3;
+const MAX_CREDITS: u16 = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +19,12 @@ pub struct MatchRules {
     pub round_ticks: u64,
     pub between_ticks: u64,
     pub score_limit: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relay_control: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requisition: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cooperative: bool,
 }
 
 impl Default for MatchRules {
@@ -26,16 +34,36 @@ impl Default for MatchRules {
             round_ticks: 5400,
             between_ticks: 240,
             score_limit: 5,
+            relay_control: false,
+            requisition: false,
+            cooperative: false,
         }
     }
 }
 
 impl MatchRules {
+    pub fn validate_arena(self, arena: &Arena) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !(self.relay_control || self.cooperative)
+                || arena
+                    .operation()
+                    .is_some_and(|operation| operation.mode == crate::OperationMode::Relays),
+            "relay control requires an arena with two operation relay sites"
+        );
+        anyhow::ensure!(self.is_valid(), "invalid match rule limits");
+        anyhow::ensure!(
+            !self.cooperative || arena.team_spawns(Team::Aqua).count() >= 2,
+            "cooperative calibration requires at least two Aqua starts"
+        );
+        Ok(())
+    }
+
     pub fn is_valid(self) -> bool {
         (1..=3600).contains(&self.warmup_ticks)
             && (60..=72000).contains(&self.round_ticks)
             && (1..=3600).contains(&self.between_ticks)
             && (1..=30).contains(&self.score_limit)
+            && !(self.cooperative && (self.relay_control || self.requisition))
     }
 }
 
@@ -44,7 +72,6 @@ struct WeaponSpec {
     reserve: u8,
     damage: u8,
     cooldown: Tick,
-    reload_time: Tick,
     spread: f32,
     kick: f32,
 }
@@ -56,7 +83,6 @@ fn spec(weapon: Weapon) -> WeaponSpec {
             reserve: 54,
             damage: 34,
             cooldown: 7,
-            reload_time: 75,
             spread: 0.005,
             kick: 0.004,
         },
@@ -65,7 +91,6 @@ fn spec(weapon: Weapon) -> WeaponSpec {
             reserve: 32,
             damage: 55,
             cooldown: 13,
-            reload_time: 60,
             spread: 0.002,
             kick: 0.009,
         },
@@ -101,9 +126,41 @@ struct Player {
     next_shot: Tick,
     recoil: f32,
     target: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requisition: Option<Requisition>,
 }
 
 impl Player {
+    fn reset_requisition(&mut self) {
+        if let Some(account) = &mut self.requisition {
+            *account = Requisition {
+                credits: INITIAL_CREDITS,
+                kit: None,
+                barrier: 0,
+                round_award: 0,
+            };
+        }
+    }
+
+    fn purchase(&mut self, selection: Weapon) {
+        let Some(account) = &mut self.requisition else {
+            return;
+        };
+        let kit = match selection {
+            Weapon::Pulse => Kit::Barrier,
+            Weapon::Arc => Kit::Arc,
+        };
+        if account.kit.is_some() || account.credits < kit.cost() {
+            return;
+        }
+        account.credits -= kit.cost();
+        account.kit = Some(kit);
+        match kit {
+            Kit::Barrier => account.barrier = 30,
+            Kit::Arc => self.active = Weapon::Arc,
+        }
+    }
+
     fn reset(&mut self, spawn: Spawn) {
         self.motion = Motion {
             position: spawn.position,
@@ -119,6 +176,11 @@ impl Player {
         self.arsenal = [loadout(Weapon::Pulse), loadout(Weapon::Arc)];
         self.next_shot = 0;
         self.recoil = 0.0;
+        if let Some(account) = &mut self.requisition {
+            account.kit = None;
+            account.barrier = 0;
+            account.round_award = 0;
+        }
     }
 
     fn state(&self) -> PlayerState {
@@ -148,6 +210,10 @@ struct State {
     tick: Tick,
     round: RoundState,
     rng: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relay: Option<RelayObjective>,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    relay_detached: std::collections::BTreeSet<PlayerId>,
 }
 
 #[derive(Debug, Clone)]
@@ -164,7 +230,7 @@ impl Game {
     }
 
     pub fn with_rules(arena: Arena, rules: MatchRules, seed: u64) -> anyhow::Result<Self> {
-        anyhow::ensure!(rules.is_valid(), "invalid match rule limits");
+        rules.validate_arena(&arena)?;
         Ok(Self {
             arena,
             rules,
@@ -180,6 +246,9 @@ impl Game {
                     winner: None,
                 },
                 rng: seed,
+                relay: (rules.relay_control || rules.cooperative)
+                    .then(|| relay_state(0, rules.cooperative)),
+                relay_detached: Default::default(),
             },
         })
     }
@@ -214,10 +283,13 @@ impl Game {
     }
 
     pub fn join(&mut self) -> Option<PlayerId> {
-        self.add_player(false, None)
+        self.add_player(false, self.rules.cooperative.then_some(Team::Aqua))
     }
 
     pub fn join_target(&mut self) -> Option<PlayerId> {
+        if self.rules.cooperative {
+            return None;
+        }
         self.add_player(true, Some(Team::Amber))
     }
 
@@ -269,6 +341,12 @@ impl Game {
             next_shot: 0,
             recoil: 0.0,
             target,
+            requisition: (self.rules.requisition && !target).then_some(Requisition {
+                credits: INITIAL_CREDITS,
+                kit: None,
+                barrier: 0,
+                round_award: 0,
+            }),
         };
         player.reset(spawn);
         if self.state.round.phase == RoundPhase::Live {
@@ -280,6 +358,26 @@ impl Game {
 
     pub fn leave(&mut self, id: PlayerId) {
         self.state.players.remove(&id);
+        self.state.relay_detached.remove(&id);
+    }
+
+    pub fn set_relay_presence(&mut self, id: PlayerId, present: bool) -> bool {
+        if self.state.relay.is_none() || !self.state.players.contains_key(&id) {
+            return false;
+        }
+        if present {
+            self.state.relay_detached.remove(&id)
+        } else {
+            self.state.relay_detached.insert(id)
+        }
+    }
+
+    pub fn round(&self) -> RoundState {
+        self.state.round
+    }
+
+    pub fn relay(&self) -> Option<RelayObjective> {
+        self.state.relay
     }
 
     pub fn observe(&self, id: PlayerId) -> Option<Observation> {
@@ -310,6 +408,18 @@ impl Game {
             local,
             visible,
             round: self.state.round,
+            relay: self.state.relay,
+            requisition: self.state.players.get(&id)?.requisition,
+            roster: self
+                .state
+                .players
+                .values()
+                .filter(|player| !player.target)
+                .map(|player| ruststrike_core::RosterEntry {
+                    id: player.id,
+                    team: player.team,
+                })
+                .collect(),
         })
     }
 
@@ -397,6 +507,15 @@ impl Game {
         let mut events = Vec::new();
         if match_rounds {
             self.advance_round(&mut events);
+        }
+        if self.rules.requisition && self.state.round.phase == RoundPhase::Warmup {
+            for (id, input) in inputs {
+                if let Some(weapon) = input.validated().and_then(|input| input.select)
+                    && let Some(player) = self.state.players.get_mut(id)
+                {
+                    player.purchase(weapon);
+                }
+            }
         }
         if matches!(
             self.state.round.phase,
@@ -494,11 +613,17 @@ impl Game {
                     .get_mut(&victim)
                     .filter(|player| player.health > 0)
                 {
-                    let amount = player.health.min(if critical {
+                    let mut damage = if critical {
                         damage.saturating_mul(2)
                     } else {
                         damage
-                    });
+                    };
+                    if let Some(account) = &mut player.requisition {
+                        let absorbed = account.barrier.min(damage / 2);
+                        account.barrier -= absorbed;
+                        damage -= absorbed;
+                    }
+                    let amount = player.health.min(damage);
                     player.health -= amount;
                     events.push(GameEvent {
                         tick: now,
@@ -518,6 +643,7 @@ impl Game {
                 }
             }
             if combat && match_rounds {
+                self.advance_relay(inputs);
                 self.resolve_round(&mut events);
             }
         }
@@ -532,18 +658,32 @@ impl Game {
                 .values()
                 .any(|player| player.team == team)
         });
-        if teams.contains(&false) && (round.phase != RoundPhase::Waiting || round.number > 0) {
+        let ready = if self.rules.cooperative {
+            self.state
+                .players
+                .keys()
+                .filter(|id| !self.state.relay_detached.contains(id))
+                .take(2)
+                .count()
+                == 2
+        } else {
+            !teams.contains(&false)
+        };
+        if !ready && (round.phase != RoundPhase::Waiting || round.number > 0) {
             self.state.round = RoundState {
                 number: 0,
                 scores: [0, 0],
                 ..round
             };
+            self.reset_relay();
+            self.reset_requisitions();
             self.reset_players();
             self.change_round(RoundPhase::Waiting, 0, None, events);
-        } else if !teams.contains(&false) {
+        } else if ready {
             match round.phase {
                 RoundPhase::Waiting | RoundPhase::Between if self.state.tick >= round.ends_at => {
                     self.state.round.number = round.number.saturating_add(1);
+                    self.reset_relay();
                     self.reset_players();
                     self.change_round(RoundPhase::Warmup, self.rules.warmup_ticks, None, events);
                 }
@@ -553,6 +693,8 @@ impl Game {
                 RoundPhase::Finished if self.state.tick >= round.ends_at => {
                     self.state.round.number = 1;
                     self.state.round.scores = [0, 0];
+                    self.reset_relay();
+                    self.reset_requisitions();
                     self.reset_players();
                     self.change_round(RoundPhase::Warmup, self.rules.warmup_ticks, None, events);
                 }
@@ -572,6 +714,12 @@ impl Game {
         }
     }
 
+    fn reset_requisitions(&mut self) {
+        for player in self.state.players.values_mut() {
+            player.reset_requisition();
+        }
+    }
+
     fn resolve_round(&mut self, events: &mut Vec<GameEvent>) {
         let alive = Team::ALL.map(|team| {
             self.state
@@ -580,16 +728,44 @@ impl Game {
                 .filter(|player| player.team == team && player.health != 0)
                 .count()
         });
-        if !alive.contains(&0) && self.state.tick < self.state.round.ends_at {
-            return;
-        }
-        let winner = match alive[0].cmp(&alive[1]) {
-            std::cmp::Ordering::Equal => None,
-            std::cmp::Ordering::Greater => Some(Team::Aqua),
-            std::cmp::Ordering::Less => Some(Team::Amber),
+        let expired = self.state.tick >= self.state.round.ends_at;
+        let winner = if let Some(relay) = self.state.relay {
+            if relay.captured == [true; 2] {
+                Some(relay.uplink)
+            } else if relay.cooperative {
+                if expired {
+                    Some(Team::Amber)
+                } else {
+                    return;
+                }
+            } else if alive == [0; 2] {
+                None
+            } else if alive[relay.uplink.index()] == 0 || expired {
+                Some(Team::ALL[1 - relay.uplink.index()])
+            } else if alive[1 - relay.uplink.index()] == 0 {
+                Some(relay.uplink)
+            } else {
+                return;
+            }
+        } else {
+            if !alive.contains(&0) && !expired {
+                return;
+            }
+            match alive[0].cmp(&alive[1]) {
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(Team::Aqua),
+                std::cmp::Ordering::Less => Some(Team::Amber),
+            }
         };
         if let Some(team) = winner {
             self.state.round.scores[team.index()] += 1;
+        }
+        for player in self.state.players.values_mut() {
+            if let Some(account) = &mut player.requisition {
+                let reward = if winner == Some(player.team) { 3 } else { 2 };
+                account.round_award = reward.min(MAX_CREDITS - account.credits);
+                account.credits += account.round_award;
+            }
         }
         let finished = self
             .state
@@ -611,6 +787,76 @@ impl Game {
             winner,
             events,
         );
+        if let Some(relay) = &mut self.state.relay {
+            relay.contested = [false; 2];
+        }
+    }
+
+    fn reset_relay(&mut self) {
+        if self.state.relay.is_some() {
+            self.state.relay = Some(relay_state(self.state.round.number, self.rules.cooperative));
+        }
+    }
+
+    fn advance_relay(&mut self, inputs: &BTreeMap<PlayerId, PlayerInput>) {
+        let Some(relay) = &mut self.state.relay else {
+            return;
+        };
+        let operation = self.arena.operation().expect("validated relay sites");
+        if relay.cooperative {
+            let occupied = operation.relays.each_ref().map(|site| {
+                self.state.players.values().any(|player| {
+                    !self.state.relay_detached.contains(&player.id)
+                        && site.contains(&self.arena, player.state())
+                        && inputs
+                            .get(&player.id)
+                            .and_then(|input| input.validated())
+                            .is_some_and(|input| input.interact)
+                })
+            });
+            if occupied == [true; 2] {
+                for (progress, site) in relay.progress.iter_mut().zip(&operation.relays) {
+                    *progress = (*progress + 1).min(site.hold_ticks());
+                }
+                if relay.progress == operation.relays.each_ref().map(|site| site.hold_ticks()) {
+                    relay.captured = [true; 2];
+                }
+            } else {
+                relay.progress = [0; 2];
+            }
+            return;
+        }
+        for (index, site) in operation.relays.iter().enumerate() {
+            if relay.captured[index] {
+                continue;
+            }
+            let mut active = false;
+            let mut blocked = false;
+            for player in
+                self.state.players.values().filter(|player| {
+                    !player.target && !self.state.relay_detached.contains(&player.id)
+                })
+            {
+                if !site.contains(&self.arena, player.state()) {
+                    continue;
+                }
+                if player.team == relay.uplink {
+                    active |= inputs
+                        .get(&player.id)
+                        .and_then(|input| input.validated())
+                        .is_some_and(|input| input.interact);
+                } else {
+                    blocked = true;
+                }
+            }
+            relay.contested[index] = active && blocked;
+            if active && !blocked {
+                relay.progress[index] += 1;
+                relay.captured[index] = relay.progress[index] == site.hold_ticks();
+            } else if !active {
+                relay.progress[index] = 0;
+            }
+        }
     }
 
     fn change_round(
@@ -634,6 +880,21 @@ impl Game {
     }
 }
 
+fn relay_state(round: u16, cooperative: bool) -> RelayObjective {
+    RelayObjective {
+        version: ruststrike_core::RELAY_OBJECTIVE_VERSION,
+        uplink: if cooperative || round == 0 || round % 2 == 1 {
+            Team::Aqua
+        } else {
+            Team::Amber
+        },
+        captured: [false; 2],
+        progress: [0; 2],
+        contested: [false; 2],
+        cooperative,
+    }
+}
+
 fn spawn(arena: &Arena, team: Team, index: usize, target: bool) -> Spawn {
     let mut spawn = arena
         .team_spawns(team)
@@ -652,7 +913,13 @@ fn update_weapon(
     rng: &mut u64,
     events: &mut Vec<GameEvent>,
 ) -> Option<Vec3> {
-    if let Some(weapon) = input.select.filter(|weapon| *weapon != player.active) {
+    if let Some(weapon) = input.select.filter(|weapon| {
+        *weapon != player.active
+            && (*weapon == Weapon::Pulse
+                || player
+                    .requisition
+                    .is_none_or(|account| account.kit == Some(Kit::Arc)))
+    }) {
         player.arsenal[slot(player.active)].reload_at = None;
         player.active = weapon;
         player.next_shot = player.next_shot.max(tick + 14);
@@ -673,7 +940,7 @@ fn update_weapon(
         && weapon.magazine < config.capacity
         && weapon.reserve > 0
     {
-        weapon.reload_at = Some(tick + config.reload_time);
+        weapon.reload_at = Some(tick + player.active.reload_ticks());
         events.push(GameEvent {
             tick,
             kind: EventKind::Reload { player: player.id },
@@ -707,6 +974,193 @@ fn rand_signed(seed: &mut u64) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requisition_rejects_invalid_purchases_and_caps_awards_until_match_reset()
+    -> anyhow::Result<()> {
+        let mut game = Game::with_rules(
+            Arena::breakwater_terminal(),
+            MatchRules {
+                warmup_ticks: 2,
+                between_ticks: 1,
+                round_ticks: 60,
+                score_limit: 4,
+                relay_control: true,
+                requisition: true,
+                ..MatchRules::default()
+            },
+            DEFAULT_SEED,
+        )?;
+        let aqua = game.join().unwrap();
+        let amber = game.join().unwrap();
+        let select = |weapon| PlayerInput {
+            select: Some(weapon),
+            ..PlayerInput::default()
+        };
+        let purchase = |id, weapon| BTreeMap::from([(id, select(weapon))]);
+        let account = |game: &Game, id| game.observe(id).unwrap().requisition.unwrap();
+
+        game.tick(&BTreeMap::from([(
+            aqua,
+            PlayerInput {
+                yaw: f32::NAN,
+                ..select(Weapon::Arc)
+            },
+        )]));
+        assert_eq!(account(&game, aqua).credits, INITIAL_CREDITS);
+        game.tick(&purchase(aqua, Weapon::Pulse));
+        assert_eq!(account(&game, aqua).kit, Some(Kit::Barrier));
+        assert_eq!(account(&game, aqua).barrier, 30);
+        game.tick(&purchase(aqua, Weapon::Arc));
+        assert_eq!(game.round().phase, RoundPhase::Live);
+        assert_eq!(
+            game.observe(aqua).unwrap().local.loadout.weapon,
+            Weapon::Pulse
+        );
+        assert_eq!(account(&game, aqua).credits, 1);
+
+        while game.round().phase == RoundPhase::Live {
+            game.tick(&BTreeMap::new());
+        }
+        assert_eq!(game.round().winner, Some(Team::Amber));
+        assert_eq!(account(&game, aqua).round_award, 2);
+        assert_eq!(account(&game, amber).round_award, 3);
+        game.tick(&purchase(aqua, Weapon::Arc));
+        assert_eq!(account(&game, aqua).credits, 0);
+        assert_eq!(account(&game, aqua).kit, Some(Kit::Arc));
+        assert_eq!(
+            game.observe(aqua).unwrap().local.loadout.weapon,
+            Weapon::Arc
+        );
+        game.tick(&purchase(aqua, Weapon::Pulse));
+        assert_eq!(account(&game, aqua).kit, Some(Kit::Arc));
+
+        while game.round().number < 3 {
+            game.tick(&BTreeMap::new());
+        }
+        assert_eq!(account(&game, aqua).credits, 3);
+        assert_eq!(account(&game, aqua).kit, None);
+        assert_eq!(account(&game, amber).credits, 8);
+        while game.round().phase != RoundPhase::Between {
+            game.tick(&BTreeMap::new());
+        }
+        assert_eq!(account(&game, amber).credits, MAX_CREDITS);
+        assert_eq!(account(&game, amber).round_award, 1);
+        while game.round().phase != RoundPhase::Finished {
+            game.tick(&BTreeMap::new());
+        }
+        assert_eq!(account(&game, amber).round_award, 0);
+        while game.round().phase == RoundPhase::Finished {
+            game.tick(&BTreeMap::new());
+        }
+        assert_eq!(game.round().scores, [0; 2]);
+        assert_eq!(account(&game, aqua).credits, INITIAL_CREDITS);
+        assert_eq!(account(&game, amber).credits, INITIAL_CREDITS);
+        Ok(())
+    }
+
+    #[test]
+    fn cooperative_round_restarts_when_a_partner_rejoins() -> anyhow::Result<()> {
+        let arena = Arena::breakwater_terminal();
+        let sites = arena.operation().unwrap().relays.clone();
+        let mut game = Game::with_rules(
+            arena,
+            MatchRules {
+                cooperative: true,
+                warmup_ticks: 1,
+                ..MatchRules::default()
+            },
+            DEFAULT_SEED,
+        )?;
+        let first = game.join().unwrap();
+        game.tick(&BTreeMap::new());
+        assert_eq!(game.round().phase, RoundPhase::Waiting);
+        let partner = game.join().unwrap();
+        game.tick(&BTreeMap::new());
+        game.tick(&BTreeMap::new());
+        assert!(game.relocate(first, sites[0].position, 0.0));
+        assert!(game.relocate(partner, sites[1].position, 0.0));
+        let interact = PlayerInput {
+            interact: true,
+            ..PlayerInput::default()
+        };
+        game.tick(&BTreeMap::from([(first, interact), (partner, interact)]));
+        assert_eq!(game.relay().unwrap().progress, [1; 2]);
+        assert!(game.set_relay_presence(partner, false));
+        game.tick(&BTreeMap::from([(first, interact), (partner, interact)]));
+        assert_eq!(game.round().phase, RoundPhase::Waiting);
+        assert_eq!(game.relay().unwrap().progress, [0; 2]);
+        assert!(game.set_relay_presence(partner, true));
+        game.tick(&BTreeMap::new());
+        assert_eq!(game.round().phase, RoundPhase::Warmup);
+        assert_eq!(game.round().number, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn relay_contest_release_capture_expiry_and_roles() -> anyhow::Result<()> {
+        let arena = Arena::breakwater_terminal();
+        let sites = arena.operation().unwrap().relays.clone();
+        let mut game = Game::with_rules(
+            arena,
+            MatchRules {
+                warmup_ticks: 1,
+                between_ticks: 1,
+                round_ticks: 600,
+                score_limit: 2,
+                relay_control: true,
+                requisition: false,
+                cooperative: false,
+            },
+            DEFAULT_SEED,
+        )?;
+        let aqua = game.join().unwrap();
+        let amber = game.join().unwrap();
+        let hold = BTreeMap::from([(
+            aqua,
+            PlayerInput {
+                interact: true,
+                ..PlayerInput::default()
+            },
+        )]);
+        game.tick(&BTreeMap::new());
+        game.tick(&BTreeMap::new());
+        assert!(game.relocate(aqua, sites[0].position, 0.0));
+        game.tick(&hold);
+        assert_eq!(game.relay().unwrap().progress, [1, 0]);
+        assert!(game.relocate(amber, sites[0].position + Vec3::X, 0.0));
+        game.tick(&hold);
+        assert_eq!(game.relay().unwrap().contested, [true, false]);
+        assert_eq!(game.relay().unwrap().progress, [1, 0]);
+        assert!(game.set_relay_presence(amber, false));
+        game.tick(&hold);
+        assert_eq!(game.relay().unwrap().progress, [2, 0]);
+        game.tick(&BTreeMap::new());
+        assert_eq!(game.relay().unwrap().progress, [0; 2]);
+        for _ in 0..sites[0].hold_ticks() {
+            game.tick(&hold);
+        }
+        assert!(game.relocate(aqua, sites[1].position, 0.0));
+        while game.current_tick() + sites[1].hold_ticks() < game.round().ends_at {
+            game.tick(&BTreeMap::new());
+        }
+        for _ in 0..sites[1].hold_ticks() {
+            game.tick(&hold);
+        }
+        assert_eq!(game.relay().unwrap().captured, [true; 2]);
+        assert_eq!(game.round().scores, [1, 0]);
+        assert_eq!(game.round().winner, Some(Team::Aqua));
+        assert!(game.set_relay_presence(amber, true));
+        game.tick(&BTreeMap::new());
+        assert_eq!(game.relay().unwrap(), relay_state(2, false));
+        game.tick(&BTreeMap::new());
+        while game.round().phase == RoundPhase::Live {
+            game.tick(&BTreeMap::new());
+        }
+        assert_eq!(game.round().phase, RoundPhase::Finished);
+        assert_eq!(game.round().scores, [2, 0]);
+        Ok(())
+    }
 
     #[test]
     fn training_shot_is_authoritative_throttled_and_ends_round() {

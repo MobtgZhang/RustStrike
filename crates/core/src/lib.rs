@@ -50,6 +50,38 @@ pub enum Weapon {
     Arc,
 }
 
+impl Weapon {
+    pub const fn reload_ticks(self) -> Tick {
+        match self {
+            Self::Pulse => 75,
+            Self::Arc => 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kit {
+    Barrier,
+    Arc,
+}
+
+impl Kit {
+    pub const fn cost(self) -> u16 {
+        match self {
+            Self::Barrier => 2,
+            Self::Arc => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Requisition {
+    pub credits: u16,
+    pub kit: Option<Kit>,
+    pub barrier: u8,
+    pub round_award: u16,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlayerInput {
@@ -63,6 +95,8 @@ pub struct PlayerInput {
     pub fire: bool,
     pub reload: bool,
     pub select: Option<Weapon>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interact: bool,
 }
 
 impl PlayerInput {
@@ -165,6 +199,31 @@ pub struct Observation {
     pub local: PlayerState,
     pub visible: Vec<VisiblePlayer>,
     pub round: RoundState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayObjective>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requisition: Option<Requisition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roster: Vec<RosterEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterEntry {
+    pub id: PlayerId,
+    pub team: Team,
+}
+
+pub const RELAY_OBJECTIVE_VERSION: u16 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayObjective {
+    pub version: u16,
+    pub uplink: Team,
+    pub captured: [bool; 2],
+    pub progress: [Tick; 2],
+    pub contested: [bool; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cooperative: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

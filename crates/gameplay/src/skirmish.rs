@@ -14,6 +14,34 @@ const SPAWN_PROTECTION: Tick = TICK_HZ as Tick * 5 / 2;
 const REINFORCEMENT_GAP: f32 = 18.0;
 const BOT_SIGHT_RANGE: f32 = 44.0;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Difficulty {
+    Cadet,
+    #[default]
+    Standard,
+    Veteran,
+}
+
+impl Difficulty {
+    pub const ALL: [Self; 3] = [Self::Cadet, Self::Standard, Self::Veteran];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cadet => "Cadet",
+            Self::Standard => "Standard",
+            Self::Veteran => "Veteran",
+        }
+    }
+
+    fn reaction_ticks(self) -> Tick {
+        match self {
+            Self::Cadet => 45,
+            Self::Standard => 26,
+            Self::Veteran => 15,
+        }
+    }
+}
+
 pub struct Skirmish {
     game: Game,
     local: PlayerId,
@@ -26,6 +54,7 @@ pub struct Skirmish {
     rng: u64,
     operation: Option<OperationState>,
     seed: u64,
+    difficulty: Difficulty,
 }
 
 struct Bot {
@@ -39,6 +68,8 @@ struct Bot {
     last_seen: Option<(Vec3, Tick)>,
     last_progress: Option<Vec3>,
     patrol: Option<Patrol>,
+    objective: Option<Vec3>,
+    difficulty: Difficulty,
 }
 
 struct Engagement {
@@ -160,6 +191,8 @@ impl Skirmish {
                 route: VecDeque::new(),
                 last_seen: None,
                 last_progress: None,
+                objective: None,
+                difficulty: Difficulty::default(),
             };
             bots.push(bot);
         }
@@ -175,7 +208,16 @@ impl Skirmish {
             rng,
             operation,
             seed,
+            difficulty: Difficulty::default(),
         })
+    }
+
+    pub fn with_difficulty(mut self, difficulty: Difficulty) -> Self {
+        self.difficulty = difficulty;
+        for bot in &mut self.bots {
+            bot.difficulty = difficulty;
+        }
+        self
     }
 
     pub fn operation(&self) -> Option<OperationView<'_>> {
@@ -188,7 +230,8 @@ impl Skirmish {
         if self.operation.is_none() {
             return Ok(false);
         }
-        *self = Self::with_operation(self.game.arena().clone(), self.bots.len(), self.seed)?;
+        *self = Self::with_operation(self.game.arena().clone(), self.bots.len(), self.seed)?
+            .with_difficulty(self.difficulty);
         Ok(true)
     }
 
@@ -235,16 +278,37 @@ impl Skirmish {
             .players()
             .find(|player| player.id == self.local)
             .expect("local player");
-        for bot in self
-            .bots
-            .iter_mut()
-            .filter(|bot| bot.respawn.is_none() && now >= bot.deploy_at)
-        {
+        let arena = self.game.arena();
+        let operation = self
+            .operation
+            .as_ref()
+            .and_then(|state| arena.operation().map(|briefing| state.view(briefing, now)));
+        for (index, bot) in self.bots.iter_mut().enumerate() {
+            if bot.respawn.is_some() || now < bot.deploy_at {
+                continue;
+            }
             let actor = self
                 .game
                 .players()
                 .find(|player| player.id == bot.id)
                 .expect("bot player");
+            let objective = operation
+                .filter(|_| now >= 8 * Tick::from(TICK_HZ) && index < 2)
+                .and_then(|view| {
+                    let candidates = view.briefing.sites().enumerate().filter(|(site, _)| {
+                        view.briefing.site_available(*site, view.active_relays)
+                    });
+                    candidates
+                        .clone()
+                        .nth(index)
+                        .or_else(|| candidates.clone().next())
+                        .map(|(_, site)| site.position)
+                });
+            if objective != bot.objective {
+                bot.objective = objective;
+                bot.route.clear();
+                bot.replan_at = now;
+            }
             let mut input = bot.input(
                 &self.nav,
                 self.game.arena(),
@@ -291,6 +355,7 @@ impl Skirmish {
                 player,
                 interact,
                 hurt,
+                self.game.players(),
             );
         }
         events
@@ -460,7 +525,7 @@ impl Bot {
             && can_see(arena, actor.motion.eye(), center);
         if sight {
             self.engagement.get_or_insert_with(|| Engagement {
-                next_shot: now + 26 + pick(rng, 21) as Tick,
+                next_shot: now + self.difficulty.reaction_ticks() + pick(rng, 21) as Tick,
                 remaining: 2 + pick(rng, 2) as u8,
             });
             self.last_seen = Some((target.motion.position, now + 4 * TICK_HZ as Tick));
@@ -501,6 +566,20 @@ impl Bot {
                     .and_then(|(point, _)| nav.nearest(arena, point));
                 if let Some(destination) = destination {
                     self.route = nav.path(arena, position, destination);
+                } else if let Some(objective) = self.objective {
+                    self.route.clear();
+                    if position.distance(objective) > 0.8
+                        && let Some(destination) = nav.nearest(arena, objective)
+                    {
+                        self.route = nav.path(arena, position, destination);
+                        if self
+                            .route
+                            .back()
+                            .is_none_or(|point| point.distance(objective) < 1.0)
+                        {
+                            self.route.push_back(objective);
+                        }
+                    }
                 } else if self.route.is_empty() {
                     let destination = if let Some(patrol) = &mut self.patrol {
                         let destination = patrol.checkpoints[patrol.next];
@@ -526,7 +605,12 @@ impl Bot {
             })
         };
 
-        let sway = ((now % 120) as f32 * TAU / 120.0 + self.id as f32).sin();
+        let sway = ((now % 120) as f32 * TAU / 120.0 + self.id as f32).sin()
+            * match self.difficulty {
+                Difficulty::Cadet => 2.0,
+                Difficulty::Standard => 1.0,
+                Difficulty::Veteran => 0.55,
+            };
         let desired_yaw = if sight {
             heading(offset) + sway * 0.035
         } else if travel.length_squared() > 0.001 {
@@ -673,6 +757,95 @@ mod tests {
             session.tick(PlayerInput::default());
             assert_eq!(session.observe().tick, tick);
         }
+    }
+
+    #[test]
+    fn furnace_retrieval_uses_either_route_and_requires_a_living_carrier() {
+        for route in [0, 1] {
+            let mut session = Skirmish::with_operation(Arena::furnace_quay(), 1, 4)
+                .unwrap()
+                .with_difficulty(Difficulty::Cadet);
+            session.bots[0].deploy_at = Tick::MAX;
+            let briefing = session.operation().unwrap().briefing.clone();
+            let site = &briefing.relays[route];
+            if route == 0 {
+                walk_to(&mut session, site.position);
+            } else {
+                assert!(session.game.relocate(session.local, site.position, 0.0));
+            }
+            for _ in 0..site.hold_ticks() {
+                session.tick_with_interaction(PlayerInput::default(), true);
+            }
+            let view = session.operation().unwrap();
+            assert!(view.active_relays[route]);
+            assert!(!view.active_relays[1 - route]);
+            assert!(!briefing.site_available(1 - route, view.active_relays));
+            if route == 0 {
+                walk_to(&mut session, briefing.extraction.position);
+                for _ in 0..briefing.extraction.hold_ticks() {
+                    session.tick_with_interaction(PlayerInput::default(), true);
+                }
+                assert_eq!(
+                    session.operation().unwrap().status,
+                    OperationStatus::Extracted
+                );
+            } else {
+                let player = session.observe().local;
+                session.operation.as_mut().unwrap().advance(
+                    session.game.arena(),
+                    session.game.current_tick(),
+                    PlayerState {
+                        health: 0,
+                        ..player
+                    },
+                    false,
+                    true,
+                    std::iter::empty(),
+                );
+                assert_eq!(session.operation().unwrap().active_relays, [false; 2]);
+            }
+            assert!(session.restart_operation().unwrap());
+            assert_eq!(session.difficulty, Difficulty::Cadet);
+        }
+    }
+
+    #[test]
+    fn furnace_guards_contest_sampling_and_reassign_to_extraction() {
+        let mut session = Skirmish::with_operation(Arena::furnace_quay(), 2, 4).unwrap();
+        let briefing = session.operation().unwrap().briefing.clone();
+        for bot in &mut session.bots {
+            bot.deploy_at = Tick::MAX;
+        }
+        let site = &briefing.relays[0];
+        assert!(session.game.relocate(session.local, site.position, 0.0));
+        for _ in 0..(8 * TICK_HZ) {
+            session.tick(PlayerInput::default());
+        }
+        let guard = session.bots[0].id;
+        assert!(session.game.relocate(guard, site.position + Vec3::X, 0.0));
+        session.bots[0].deploy_at = 0;
+        session.tick_with_interaction(PlayerInput::default(), true);
+        assert_eq!(session.bots[0].objective, Some(site.position));
+        assert!(session.operation().unwrap().contested);
+        assert_eq!(session.operation().unwrap().progress, 0.0);
+
+        assert!(
+            session
+                .game
+                .relocate(guard, briefing.relays[1].position, 0.0)
+        );
+        for _ in 0..site.hold_ticks() {
+            session.tick_with_interaction(PlayerInput::default(), true);
+            session
+                .game
+                .relocate(guard, briefing.relays[1].position, 0.0);
+        }
+        assert_eq!(session.operation().unwrap().active_relays, [true, false]);
+        session.tick(PlayerInput::default());
+        assert_eq!(
+            session.bots[0].objective,
+            Some(briefing.extraction.position)
+        );
     }
 
     #[test]

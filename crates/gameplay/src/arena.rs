@@ -10,6 +10,7 @@ use ruststrike_core::{PLAYER_RADIUS, STAND_HEIGHT, Team};
 const MAX_MAP_BYTES: u64 = 256 * 1024;
 pub const BUNDLED_MAP: &str = include_str!("../../../assets/maps/relay-9.toml");
 const FURNACE_QUAY: &str = include_str!("../../../assets/maps/furnace-quay.toml");
+const FURNACE_RETRIEVAL: &str = include_str!("../../../assets/missions/furnace-retrieval.toml");
 const BREAKWATER_TERMINAL: &str = include_str!("../../../assets/maps/breakwater-terminal.toml");
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -256,6 +257,9 @@ impl Arena {
             "arena exceeds 256 KiB"
         );
         let mut arena: Self = toml::from_str(source)?;
+        if source == FURNACE_QUAY {
+            arena.operation = Some(toml::from_str(FURNACE_RETRIEVAL)?);
+        }
         ensure!(
             arena.version == 1,
             "unsupported arena version {}",

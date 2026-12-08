@@ -60,6 +60,7 @@ fn evaluate(bytes: &[u8], base: MatchRules) -> Result<MatchRules> {
         round_ticks: u64::try_from(rule_value(1, base.round_ticks.try_into()?)?)?,
         between_ticks: u64::try_from(rule_value(2, base.between_ticks.try_into()?)?)?,
         score_limit: u8::try_from(rule_value(3, base.score_limit.into())?)?,
+        ..base
     };
     ensure!(rules.is_valid(), "rule mod returned invalid match rules");
     Ok(rules)
