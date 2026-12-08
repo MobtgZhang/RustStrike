@@ -1,0 +1,11 @@
+version = 1
+author = "RustStrike contributors"
+license = "MIT"
+
+[interface]
+frequencies = [392.0, 587.0, 784.0]
+seconds = 0.21
+
+[ambience]
+frequencies = [37.0, 53.0, 103.0]
+seconds = 4.0

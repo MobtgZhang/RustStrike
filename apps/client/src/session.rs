@@ -9,19 +9,22 @@ use std::{
 use anyhow::{Context, Result};
 use ruststrike_api::{
     Replay,
-    net::{NetError, OnlineClient, PlayerToken, RejoinToken},
+    net::{NetError, OnlineClient, PlayerToken, RejectReason, RejoinToken},
 };
 use ruststrike_core::{
     GameEvent, Motion, Observation, PlayerId, PlayerInput, RoundPhase, TICK_HZ, Tick, VisiblePlayer,
 };
-use ruststrike_gameplay::{Arena, Game, OperationView, Skirmish, simulate_motion};
+use ruststrike_gameplay::{Arena, Difficulty, Game, OperationView, Skirmish, simulate_motion};
 
+#[derive(Clone)]
 pub enum SessionKind {
+    Idle,
     Training,
     Skirmish {
         count: usize,
         seed: u64,
         operation: bool,
+        difficulty: Difficulty,
     },
     Online(SocketAddr, Option<PlayerToken>),
     Replay(PathBuf),
@@ -57,6 +60,7 @@ pub struct Session {
 }
 
 enum Source {
+    Idle,
     Training {
         game: Box<Game>,
         local: PlayerId,
@@ -75,15 +79,18 @@ struct Online {
     endpoint: SocketAddr,
     player_token: Option<PlayerToken>,
     reconnect: Option<mpsc::Receiver<Result<OnlineClient, NetError>>>,
+    rejoin_token: Option<RejoinToken>,
     pending: VecDeque<(u64, PlayerInput, Instant)>,
     ack_ms: f32,
     skips: u64,
     status: &'static str,
+    error: Option<String>,
 }
 
 impl Session {
     pub fn new(arena: &Arena, kind: SessionKind) -> Result<Self> {
         let (source, latest) = match kind {
+            SessionKind::Idle => (Source::Idle, None),
             SessionKind::Training => {
                 let mut game = Box::new(Game::new(arena.clone()));
                 let local = game.join().context("training player spawn unavailable")?;
@@ -96,36 +103,44 @@ impl Session {
                 count,
                 seed,
                 operation,
+                difficulty,
             } => {
-                let game = Box::new(if operation {
+                let game = if operation {
                     Skirmish::with_operation(arena.clone(), count, seed)?
                 } else {
                     Skirmish::new(arena.clone(), count, seed)?
-                });
+                };
+                let game = Box::new(game.with_difficulty(difficulty));
                 let latest = game.observe();
                 (Source::Skirmish(game), Some(latest))
             }
             SessionKind::Online(endpoint, player_token) => {
                 let fingerprint = arena.fingerprint();
-                let connection = match &player_token {
-                    Some(token) => OnlineClient::connect_private(endpoint, fingerprint, token),
-                    None => OnlineClient::connect(endpoint, fingerprint),
-                }
-                .context("join server")?;
-                log::info!(
-                    "joined {endpoint} as player {}",
-                    connection.session().player_id
-                );
+                let credential = player_token.clone();
+                let (sender, receiver) = mpsc::sync_channel(1);
+                std::thread::Builder::new()
+                    .name("ruststrike-connect".into())
+                    .spawn(move || {
+                        let result = match &credential {
+                            Some(token) => {
+                                OnlineClient::connect_private(endpoint, fingerprint, token)
+                            }
+                            None => OnlineClient::connect(endpoint, fingerprint),
+                        };
+                        let _ = sender.send(result);
+                    })?;
                 (
                     Source::Online(Box::new(Online {
-                        connection: Some(connection),
+                        connection: None,
                         endpoint,
                         player_token,
-                        reconnect: None,
+                        reconnect: Some(receiver),
+                        rejoin_token: None,
                         pending: VecDeque::new(),
                         ack_ms: 0.0,
                         skips: 0,
-                        status: "LINKING",
+                        status: "CONNECTING",
+                        error: None,
                     })),
                     None,
                 )
@@ -163,6 +178,7 @@ impl Session {
         let mut snapshot = None;
         let mut predict = false;
         match &mut self.source {
+            Source::Idle => (),
             Source::Training { game, local } => {
                 update.events = game.tick(&BTreeMap::from([(*local, input)]));
                 snapshot = game.observe(*local);
@@ -175,20 +191,36 @@ impl Session {
                 if let Some(receiver) = &online.reconnect {
                     match receiver.try_recv() {
                         Ok(Ok(connection)) => {
+                            online.rejoin_token = Some(connection.rejoin_token());
                             online.reconnect = None;
                             online.connection = Some(connection);
                             online.status = "LINKING";
+                            online.error = None;
                             online.pending.clear();
                             self.latest = None;
                             self.previous = None;
                             self.motion = None;
                         }
                         Ok(Err(error)) => {
-                            log::warn!("reconnect failed: {error}");
+                            log::warn!("connection failed: {error}");
+                            online.error = Some(match error {
+                                NetError::Rejected(RejectReason::InvalidRejoinToken) => {
+                                    online.rejoin_token = None;
+                                    "Session ended. Select Restart or Reconnect to join again."
+                                        .into()
+                                }
+                                NetError::Rejected(RejectReason::MapMismatch) => {
+                                    online.rejoin_token = None;
+                                    "Map mismatch. Go to Main Menu, then Join Server > Check server."
+                                        .into()
+                                }
+                                _ => error.to_string(),
+                            });
                             online.reconnect = None;
                             online.status = "DISCONNECTED";
                         }
                         Err(mpsc::TryRecvError::Disconnected) => {
+                            online.error = Some("Connection worker stopped".into());
                             online.reconnect = None;
                             online.status = "DISCONNECTED";
                         }
@@ -225,7 +257,7 @@ impl Session {
                         .as_ref()
                         .is_some_and(|next| need_reset(self.latest.as_ref(), next));
                     if problem.is_none() && (snapshot.is_some() || self.latest.is_some()) {
-                        let input = if reset {
+                        let mut input = if reset {
                             let motion = snapshot
                                 .as_ref()
                                 .context("missing reset snapshot")?
@@ -240,6 +272,7 @@ impl Session {
                         } else {
                             input
                         };
+                        input.interact &= connection.session().capabilities.rules.relay_control;
                         match connection.send_input(input) {
                             Ok(sequence) => {
                                 if online.pending.len() == 120 {
@@ -383,6 +416,7 @@ impl Session {
 
     pub fn status(&self) -> &'static str {
         match &self.source {
+            Source::Idle => "TITLE",
             Source::Training { .. } => "TRAINING",
             Source::Skirmish(game) if game.operation().is_some() => "OPERATION",
             Source::Skirmish(_) => "SKIRMISH",
@@ -429,6 +463,37 @@ impl Session {
         } else {
             None
         }
+    }
+
+    pub fn connection_error(&self) -> Option<&str> {
+        match &self.source {
+            Source::Online(online) => online.error.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn request_reconnect(&mut self, arena: &Arena) -> Result<bool> {
+        let Source::Online(online) = &mut self.source else {
+            return Ok(false);
+        };
+        if online.reconnect.is_some() {
+            return Ok(true);
+        }
+        let Some(token) = online.rejoin_token.clone() else {
+            return Ok(false);
+        };
+        let receiver = reconnect(
+            online.endpoint,
+            arena.fingerprint(),
+            token,
+            online.player_token.clone(),
+        )?;
+        online.connection = None;
+        online.pending.clear();
+        online.error = None;
+        online.status = "RECONNECTING";
+        online.reconnect = Some(receiver);
+        Ok(true)
     }
 
     pub fn replay_info(&self) -> Option<(Tick, Tick, bool)> {
@@ -501,11 +566,39 @@ fn reconnect(
                     ),
                     None => OnlineClient::rejoin(endpoint, map.clone(), token.clone()),
                 };
-                if last.is_ok() {
+                if last.is_ok()
+                    || matches!(&last, Err(NetError::Rejected(reason)) if *reason != RejectReason::SessionActive)
+                {
                     break;
                 }
             }
             let _ = sender.send(last);
         })?;
     Ok(receiver)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_connection_exposes_error_and_can_return_to_idle() -> Result<()> {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = socket.local_addr()?;
+        drop(socket);
+        let arena = Arena::bundled();
+        let mut session = Session::new(&arena, SessionKind::Online(address, None))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.connection_error().is_none() && Instant::now() < deadline {
+            session.tick(&arena, PlayerInput::default(), false, Instant::now())?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.connection_error().is_some());
+        assert_eq!(session.status(), "DISCONNECTED");
+        assert!(!session.request_reconnect(&arena)?);
+        session = Session::new(&arena, SessionKind::Idle)?;
+        assert_eq!(session.status(), "TITLE");
+        assert!(session.network_info().is_none());
+        Ok(())
+    }
 }

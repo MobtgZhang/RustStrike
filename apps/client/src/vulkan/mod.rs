@@ -3,6 +3,8 @@ mod frame;
 mod pipeline;
 mod swapchain;
 
+use std::rc::Rc;
+
 use anyhow::{Context, Result, ensure};
 use ash::vk;
 use glam::Mat4;
@@ -22,6 +24,14 @@ pub struct Vertex {
     pub surface: u32,
 }
 
+#[derive(Default)]
+pub struct UploadProfile {
+    pub bytes: usize,
+    pub ms: f64,
+    pub vertex_buffer_allocated: bool,
+    pub gpu_ms_previous: Option<f64>,
+}
+
 pub struct Renderer {
     swapchain: Option<Swapchain>,
     frame: Frame,
@@ -32,10 +42,10 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(window: &Window, validation: bool) -> Result<Self> {
+    pub fn new(window: &Window, validation: bool, profile: bool) -> Result<Self> {
         let instance = InstanceContext::new(window, validation)?;
         let device = DeviceContext::new(&instance)?;
-        let frame = Frame::new(&device)?;
+        let frame = Frame::new(&device, profile)?;
         let mut renderer = Self {
             swapchain: None,
             frame,
@@ -51,10 +61,14 @@ impl Renderer {
         Ok(renderer)
     }
 
+    pub fn upload_profile(&self) -> &UploadProfile {
+        &self.frame.profile
+    }
+
     pub fn draw(
         &mut self,
-        size: PhysicalSize<u32>,
-        world: &[Vertex],
+        window: &Window,
+        world: (&Rc<[Vertex]>, &[Vertex]),
         viewmodel: &[Vertex],
         hud: &[Vertex],
         view_projection: Mat4,
@@ -64,6 +78,7 @@ impl Renderer {
             !self.frame_aborted,
             "Vulkan renderer cannot continue after an interrupted frame"
         );
+        let size = window.inner_size();
         if size.width == 0 || size.height == 0 {
             self.needs_rebuild = true;
             return Ok(false);
@@ -105,6 +120,7 @@ impl Renderer {
         let image = &mut targets.images[index as usize];
         image.prepare_presentation()?;
         self.frame.submit(self.device.graphics_queue, image.ready)?;
+        window.pre_present_notify();
         match targets.present(self.device.present_queue, index) {
             Ok(present_suboptimal) => {
                 self.frame_aborted = false;

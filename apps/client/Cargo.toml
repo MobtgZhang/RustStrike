@@ -10,6 +10,7 @@ default = ["audio"]
 audio = ["dep:rodio"]
 
 [dependencies]
+ab_glyph = "0.2.32"
 anyhow.workspace = true
 ash = "0.38"
 ash-window = "0.13"

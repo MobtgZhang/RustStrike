@@ -1,0 +1,92 @@
+version = 1
+
+[provenance]
+credit = "RustStrike contributors"
+license = "MIT"
+origin = "Original models and pixel patterns authored for RustStrike in this catalog"
+
+[materials.cobalt]
+tint = [45, 130, 176]
+pixels = ["01999910", "19999991", "99900999", "99000099", "99900999", "19999991", "01999910"]
+
+[materials.ivory]
+tint = [217, 226, 195]
+
+[materials.structural]
+tint = [49, 66, 71]
+
+[materials.gold]
+tint = [244, 166, 53]
+pixels = ["00999000", "09990009", "99900099", "99000999", "90009990", "00099900"]
+
+[materials.oxide]
+tint = [193, 68, 35]
+
+[materials.jade]
+tint = [104, 230, 163]
+pixels = ["00111100", "01900910", "01900910", "01199110", "00111100"]
+
+[models.warehouse-crest]
+parts = [
+    { center = [0.0, 0.0, 0.0], size = [4.8, 1.1, 0.14], material = "cobalt" },
+    { center = [0.0, 0.72, 0.0], size = [3.4, 0.24, 0.2], material = "ivory" },
+    { center = [0.0, 1.04, 0.0], size = [1.95, 0.39, 0.25], material = "cobalt" },
+]
+
+[models.customs-signal]
+parts = [
+    { center = [0.0, 0.25, 0.0], size = [0.44, 2.1, 0.38], material = "structural" },
+    { center = [0.0, 1.55, 0.0], size = [1.9, 0.72, 0.28], material = "ivory" },
+    { center = [-0.58, 1.55, 0.17], size = [0.48, 0.35, 0.08], material = "jade" },
+    { center = [0.58, 1.55, 0.17], size = [0.48, 0.35, 0.08], material = "jade" },
+]
+
+[models.gantry-crown]
+parts = [
+    { center = [0.0, 0.0, 0.0], size = [4.5, 0.29, 0.3], material = "gold" },
+    { center = [-1.8, 0.72, 0.0], size = [0.28, 1.4, 0.33], material = "oxide" },
+    { center = [1.8, 0.72, 0.0], size = [0.28, 1.4, 0.33], material = "oxide" },
+    { center = [0.0, 1.45, 0.0], size = [4.4, 0.24, 0.33], material = "gold" },
+    { center = [0.0, 0.91, 0.0], size = [0.48, 0.61, 0.43], material = "structural" },
+]
+
+[models.underpass-strip]
+parts = [
+    { center = [0.0, 0.0, 0.0], size = [2.8, 0.48, 0.13], material = "structural" },
+    { center = [-0.80, 0.0, 0.08], size = [0.56, 0.27, 0.04], material = "jade" },
+    { center = [0.0, 0.0, 0.08], size = [0.56, 0.27, 0.04], material = "jade" },
+    { center = [0.80, 0.0, 0.08], size = [0.56, 0.27, 0.04], material = "jade" },
+]
+
+[models.furnace-stack]
+parts = [
+    { center = [0.0, 0.24, 0.0], size = [2.9, 0.48, 1.0], material = "oxide" },
+    { center = [-0.8, 1.45, 0.0], size = [0.56, 2.4, 0.58], material = "structural" },
+    { center = [0.0, 2.07, 0.0], size = [0.75, 3.2, 0.77], material = "oxide" },
+    { center = [0.8, 1.45, 0.0], size = [0.56, 2.4, 0.58], material = "structural" },
+    { center = [0.0, 3.76, 0.0], size = [1.03, 0.22, 1.03], material = "gold" },
+]
+
+[models.service-automaton]
+parts = [
+    { center = [-0.16, 0.21, 0.0], size = [0.20, 0.42, 0.27], material = "structural" },
+    { center = [0.16, 0.21, 0.0], size = [0.20, 0.42, 0.27], material = "structural" },
+    { center = [0.0, 0.66, 0.0], size = [0.53, 0.53, 0.35], material = "ivory" },
+    { center = [-0.37, 0.62, 0.04], size = [0.16, 0.36, 0.21], material = "oxide", swing_degrees = -25.0 },
+    { center = [0.37, 0.62, 0.04], size = [0.16, 0.36, 0.21], material = "oxide", swing_degrees = 25.0 },
+    { center = [0.0, 1.13, 0.0], size = [0.48, 0.31, 0.32], material = "jade", swing_degrees = 42.0 },
+]
+
+[arenas]
+"a453914848689cead455b0a5b7d31bb7526ca529c3740f3da66b35a8b243b21c" = [
+    { model = "warehouse-crest", label = "Bonded Warehouse", position = [-34.9, 5.25, 17.15], view_offset = [4.0, 0.8, 10.0] },
+    { model = "customs-signal", label = "Customs Yard Signal", position = [-12.72, 4.5, -7.0], yaw_degrees = 90.0, view_offset = [9.0, 1.0, 4.0] },
+    { model = "gantry-crown", label = "Gantry Crane", position = [35.5, 5.3, 23.55], view_offset = [-6.0, 1.8, 10.0] },
+    { model = "underpass-strip", label = "Underpass Lights", position = [24.3, 2.8, -0.5], view_offset = [-2.0, -0.9, 5.0] },
+    { model = "service-automaton", label = "Warehouse Service Automaton", position = [-35.6, 4.55, 17.15], view_offset = [0.0, 1.5, 4.0] },
+]
+"3c3830ea6a3e0bca62f3d2eb9d4f6293996440590392d8f411a1b6f2d123f9e2" = [
+    { model = "furnace-stack", label = "Furnace Exhaust Stack", position = [0.0, 4.05, -2.0], view_offset = [5.0, 3.0, 11.0] },
+    { model = "furnace-stack", label = "Copper Bay Stack", position = [18.0, 5.9, 7.8], scale = 0.72, view_offset = [-8.0, 1.8, 5.0] },
+    { model = "service-automaton", label = "Pump Hall Service Automaton", position = [-8.0, 3.43, 11.45], view_offset = [2.0, 1.3, 4.0] },
+]

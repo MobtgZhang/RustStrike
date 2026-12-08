@@ -20,7 +20,7 @@ struct HudOutput {
 fn vs_world(@location(0) position: vec3<f32>, @location(1) color: vec4<f32>,
     @location(2) surface: u32) -> WorldOutput {
     var clip = transform.view_projection * vec4<f32>(position, 1.0);
-    if surface == 9u {
+    if surface == 9u || surface == 10u {
         clip.z = clip.w * 0.999999;
     }
     return WorldOutput(clip, color, position, surface);
@@ -45,6 +45,13 @@ fn seam(value: f32, width: f32, aa: f32) -> f32 {
 
 @fragment
 fn fs_world(input: WorldOutput) -> @location(0) vec4<f32> {
+    if input.surface == 0u {
+        return input.color;
+    }
+    if input.surface == 10u {
+        let elevation = clamp(input.world.y / input.color.a, 0.0, 1.0);
+        return vec4<f32>(mix(vec3<f32>(0.66, 0.66, 0.59), vec3<f32>(0.17, 0.36, 0.51), elevation), 1.0);
+    }
     let across = dpdx(input.world);
     let vertical = dpdy(input.world);
     let normal = abs(cross(across, vertical));

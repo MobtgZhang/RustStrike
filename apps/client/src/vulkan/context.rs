@@ -211,6 +211,8 @@ pub(super) struct DeviceContext {
     pub(super) depth_format: vk::Format,
     pub(super) memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub(super) present_fences: bool,
+    pub(super) timestamp_bits: u32,
+    pub(super) timestamp_period: f32,
 }
 
 impl DeviceContext {
@@ -258,6 +260,11 @@ impl DeviceContext {
                 instance.get_physical_device_memory_properties(selected.physical_device)
             },
             present_fences: selected.present_fences,
+            timestamp_bits: unsafe {
+                instance.get_physical_device_queue_family_properties(selected.physical_device)
+            }[selected.graphics_family as usize]
+                .timestamp_valid_bits,
+            timestamp_period: selected.properties.limits.timestamp_period,
             device,
         };
         let name = selected

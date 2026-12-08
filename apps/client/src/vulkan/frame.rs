@@ -1,11 +1,11 @@
-use std::{ptr, ptr::NonNull};
+use std::{ptr, ptr::NonNull, rc::Rc, time::Instant};
 
 use anyhow::{Context, Result, ensure};
 use ash::vk;
 use glam::{Mat4, Vec4};
 
 use super::{
-    Vertex,
+    UploadProfile, Vertex,
     context::DeviceContext,
     swapchain::{Swapchain, Targets},
 };
@@ -22,10 +22,13 @@ pub(super) struct Frame {
     finished: vk::Fence,
     pending: bool,
     vertices: Option<VertexBuffer>,
+    uploaded_world: Option<Rc<[Vertex]>>,
+    timestamps: vk::QueryPool,
+    pub(super) profile: UploadProfile,
 }
 
 impl Frame {
-    pub(super) fn new(context: &DeviceContext) -> Result<Self> {
+    pub(super) fn new(context: &DeviceContext, profile: bool) -> Result<Self> {
         let device = &context.device;
         let mut frame = Self {
             device: device.clone(),
@@ -36,6 +39,9 @@ impl Frame {
             finished: vk::Fence::null(),
             pending: false,
             vertices: None,
+            uploaded_world: None,
+            timestamps: vk::QueryPool::null(),
+            profile: UploadProfile::default(),
         };
         let pool = vk::CommandPoolCreateInfo::default().queue_family_index(context.graphics_family);
         frame.pool = unsafe { device.create_command_pool(&pool, None) }
@@ -51,16 +57,24 @@ impl Frame {
             unsafe { device.create_fence(&fence, None) }.context("create Vulkan acquire fence")?;
         frame.finished = unsafe { device.create_fence(&fence, None) }
             .context("create Vulkan submission fence")?;
+        if profile && context.timestamp_bits > 0 {
+            let query = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2);
+            frame.timestamps = unsafe { device.create_query_pool(&query, None) }
+                .context("create Vulkan timestamp queries")?;
+        }
         Ok(frame)
     }
 
     pub(super) fn prepare(
         &mut self,
         context: &DeviceContext,
-        world: &[Vertex],
+        world: (&Rc<[Vertex]>, &[Vertex]),
         viewmodel: &[Vertex],
         hud: &[Vertex],
     ) -> Result<[u32; 3]> {
+        self.profile = UploadProfile::default();
         if self.pending {
             unsafe {
                 self.device
@@ -68,14 +82,40 @@ impl Frame {
             }
             .context("wait for Vulkan frame submission")?;
             self.pending = false;
+            if self.timestamps != vk::QueryPool::null() {
+                let mut ticks = [0_u64; 2];
+                unsafe {
+                    self.device.get_query_pool_results(
+                        self.timestamps,
+                        0,
+                        &mut ticks,
+                        vk::QueryResultFlags::TYPE_64,
+                    )
+                }
+                .context("read Vulkan timestamp queries")?;
+                let bits = context.timestamp_bits;
+                let mask = if bits >= 64 {
+                    u64::MAX
+                } else {
+                    (1_u64 << bits) - 1
+                };
+                let elapsed = ticks[1].wrapping_sub(ticks[0]) & mask;
+                self.profile.gpu_ms_previous =
+                    Some(elapsed as f64 * f64::from(context.timestamp_period) / 1_000_000.0);
+            }
         }
-        let count = world
+        let (fixed, dynamic) = world;
+        let world_count = fixed
             .len()
+            .checked_add(dynamic.len())
+            .context("world vertex count overflow")?;
+        let count = world_count
             .checked_add(viewmodel.len())
             .and_then(|count| count.checked_add(hud.len()))
             .context("vertex count overflow")?;
         u32::try_from(count).context("frame contains too many Vulkan vertices")?;
         if count != 0 {
+            let started = Instant::now();
             let bytes = count
                 .checked_mul(size_of::<Vertex>())
                 .context("vertex buffer size overflow")?;
@@ -94,11 +134,25 @@ impl Frame {
                     .unwrap_or(bytes)
                     .max(4096);
                 self.vertices = Some(VertexBuffer::new(context, capacity)?);
+                self.uploaded_world = None;
+                self.profile.vertex_buffer_allocated = true;
             }
+            let fixed_bytes = size_of_val(fixed.as_ref());
+            let cached = self
+                .uploaded_world
+                .as_ref()
+                .is_some_and(|mesh| Rc::ptr_eq(mesh, fixed));
+            let offset = if cached { fixed_bytes } else { 0 };
+            let new_fixed = if cached { &[][..] } else { fixed.as_ref() };
             self.vertices
                 .as_ref()
                 .expect("vertex buffer allocated")
-                .upload([world, viewmodel, hud])?;
+                .upload(offset, [new_fixed, dynamic, viewmodel, hud])?;
+            if !cached {
+                self.uploaded_world = Some(Rc::clone(fixed));
+            }
+            self.profile.bytes = bytes - offset;
+            self.profile.ms = started.elapsed().as_secs_f64() * 1000.0;
         }
         unsafe {
             self.device
@@ -107,7 +161,7 @@ impl Frame {
         .context("reset Vulkan command pool")?;
         unsafe { self.device.reset_fences(&[self.acquired]) }
             .context("reset Vulkan acquire fence")?;
-        Ok([world.len() as u32, viewmodel.len() as u32, hud.len() as u32])
+        Ok([world_count as u32, viewmodel.len() as u32, hud.len() as u32])
     }
 
     pub(super) fn acquire(&mut self, targets: &Targets) -> Result<(u32, bool), vk::Result> {
@@ -149,6 +203,17 @@ impl Frame {
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         unsafe { device.begin_command_buffer(commands, &begin) }
             .context("begin Vulkan frame commands")?;
+        if self.timestamps != vk::QueryPool::null() {
+            unsafe {
+                device.cmd_reset_query_pool(commands, self.timestamps, 0, 2);
+                device.cmd_write_timestamp(
+                    commands,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    self.timestamps,
+                    0,
+                );
+            }
+        }
 
         let clear = [
             vk::ClearValue {
@@ -216,6 +281,16 @@ impl Frame {
             );
         }
         unsafe { device.cmd_end_render_pass(commands) };
+        if self.timestamps != vk::QueryPool::null() {
+            unsafe {
+                device.cmd_write_timestamp(
+                    commands,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    self.timestamps,
+                    1,
+                )
+            };
+        }
         unsafe { device.end_command_buffer(commands) }.context("end Vulkan frame commands")
     }
 
@@ -263,6 +338,7 @@ impl Drop for Frame {
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_fence(self.finished, None);
             self.device.destroy_fence(self.acquired, None);
+            self.device.destroy_query_pool(self.timestamps, None);
         }
     }
 }
@@ -322,9 +398,8 @@ impl VertexBuffer {
         Ok(buffer)
     }
 
-    fn upload(&self, draws: [&[Vertex]; 3]) -> Result<()> {
+    fn upload(&self, mut offset: usize, draws: [&[Vertex]; 4]) -> Result<()> {
         let mapped = self.mapped.expect("vertex memory mapped").as_ptr();
-        let mut offset = 0;
         for vertices in draws {
             let bytes = bytemuck::cast_slice::<_, u8>(vertices);
             debug_assert!(offset + bytes.len() <= self.capacity);

@@ -1,31 +1,50 @@
-use std::time::{Duration, Instant};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use font8x8::{BASIC_FONTS, UnicodeFonts};
 use glam::Vec3;
-use ruststrike_core::{Motion, Observation, RoundPhase, TICK_HZ, Team, Tick, Weapon};
-use ruststrike_gameplay::{
-    Arena, Bounds, Material, OperationStatus, OperationView, Pipe, Ramp, Sign, SignFacing,
+use ruststrike_core::{
+    Kit, Motion, Observation, RELAY_OBJECTIVE_VERSION, RelayObjective, RoundPhase, TICK_HZ, Team,
+    Tick, Weapon,
 };
-use winit::dpi::PhysicalSize;
+use ruststrike_gameplay::{
+    Arena, Bounds, Material, ObjectiveSite, Operation, OperationMode, OperationStatus,
+    OperationView, Pipe, Ramp, Sign, SignFacing,
+};
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 
-use crate::{avatar::Operators, session::VisiblePose, vulkan::Vertex};
+use crate::{
+    avatar::Operators,
+    content::{Catalog, Placement},
+    interface_font,
+    session::VisiblePose,
+    vulkan::Vertex,
+};
 
 type Color = [f32; 4];
-const INK: Color = [0.015, 0.029, 0.033, 0.92];
-const LIGHT: Color = [0.84, 0.91, 0.88, 1.0];
-const MUTED: Color = [0.36, 0.52, 0.51, 1.0];
-const AQUA: Color = [0.15, 0.79, 0.68, 1.0];
+const INK: Color = [0.014, 0.022, 0.037, 0.94];
+const LIGHT: Color = [0.89, 0.93, 0.98, 1.0];
+const MUTED: Color = [0.51, 0.63, 0.74, 1.0];
+const AQUA: Color = [0.22, 0.91, 0.82, 1.0];
 const AMBER: Color = [1.0, 0.54, 0.22, 1.0];
-const EDGE: Color = [0.22, 0.38, 0.37, 0.9];
+const EDGE: Color = [0.15, 0.24, 0.35, 0.92];
 
 pub struct Scene {
-    mesh: Vec<Vertex>,
-    fixed: usize,
+    fixed: Rc<[Vertex]>,
+    dynamic: Vec<Vertex>,
     operators: Operators,
 }
 
 impl Scene {
-    pub fn new(arena: &Arena, operators: Operators) -> Self {
+    pub fn new(
+        arena: &Arena,
+        operators: Operators,
+        catalog: &Catalog,
+        landmarks: &[Placement],
+        detailed: bool,
+    ) -> Self {
         let bounds = arena.bounds();
         let span = bounds.max - bounds.min;
         let mut mesh = Vec::new();
@@ -33,7 +52,9 @@ impl Scene {
         floor(&mut mesh, arena);
         for surface in arena.solids() {
             material_faces(&mut mesh, corners(surface.bounds), surface.material);
-            detail(&mut mesh, surface.bounds, surface.material);
+            if detailed {
+                detail(&mut mesh, surface.bounds, surface.material);
+            }
         }
         for ramp in arena.ramps() {
             wedge(&mut mesh, *ramp);
@@ -94,10 +115,15 @@ impl Scene {
                 [0.58, 0.36, 0.18, 1.0],
             );
         }
-        let fixed = mesh.len();
+        catalog.append(&mut mesh, landmarks, false, 0.0);
+        if !detailed {
+            for vertex in &mut mesh {
+                vertex.surface = if vertex.surface == 9 { 10 } else { 0 };
+            }
+        }
         Self {
-            mesh,
-            fixed,
+            fixed: mesh.into(),
+            dynamic: Vec::new(),
             operators,
         }
     }
@@ -108,17 +134,34 @@ impl Scene {
         eye: Vec3,
         operation: Option<OperationView<'_>>,
     ) {
-        self.mesh.truncate(self.fixed);
+        self.dynamic.clear();
         if let Some(operation) = operation {
-            objective_markers(&mut self.mesh, operation);
+            objective_markers(&mut self.dynamic, operation);
         }
         for pose in players {
-            crate::avatar::draw(&mut self.mesh, &self.operators, pose, eye);
+            crate::avatar::draw(&mut self.dynamic, &self.operators, pose, eye);
         }
     }
 
-    pub fn vertices(&self) -> &[Vertex] {
-        &self.mesh
+    pub fn vertices(&self) -> (&Rc<[Vertex]>, &[Vertex]) {
+        (&self.fixed, &self.dynamic)
+    }
+
+    pub fn animate(&mut self, catalog: &Catalog, landmarks: &[Placement], phase: f32) {
+        catalog.append(&mut self.dynamic, landmarks, true, phase * 2.0);
+    }
+
+    pub fn relay_markers(&mut self, relay: RelayObjective, briefing: &Operation) {
+        for (index, site) in briefing.relays.iter().enumerate() {
+            let color = if relay.captured[index] {
+                AQUA
+            } else if relay.contested[index] {
+                AMBER
+            } else {
+                LIGHT
+            };
+            site_ring(&mut self.dynamic, site, color);
+        }
     }
 }
 
@@ -126,29 +169,37 @@ fn objective_markers(mesh: &mut Vec<Vertex>, operation: OperationView<'_>) {
     for (index, site) in operation.briefing.sites().enumerate() {
         let color = match operation.active_relays.get(index) {
             Some(true) => AQUA,
-            Some(false) => AMBER,
-            None if operation.active_relays == [true; 2] => AQUA,
-            None => MUTED,
+            _ if operation
+                .briefing
+                .site_available(index, operation.active_relays) =>
+            {
+                AMBER
+            }
+            _ => MUTED,
         };
-        let center = site.position + Vec3::Y * 0.027;
-        let segments = 24;
-        for segment in 0..segments {
-            let edge = |index: usize, radius: f32| {
-                let angle = std::f32::consts::TAU * index as f32 / segments as f32;
-                let (sin, cos) = angle.sin_cos();
-                center + Vec3::new(cos * radius, 0.0, sin * radius)
-            };
-            quad(
-                mesh,
-                [
-                    edge(segment, site.radius - 0.13),
-                    edge(segment + 1, site.radius - 0.13),
-                    edge(segment + 1, site.radius),
-                    edge(segment, site.radius),
-                ],
-                color,
-            );
-        }
+        site_ring(mesh, site, color);
+    }
+}
+
+fn site_ring(mesh: &mut Vec<Vertex>, site: &ObjectiveSite, color: Color) {
+    let center = site.position + Vec3::Y * 0.027;
+    let segments = 24;
+    for segment in 0..segments {
+        let edge = |index: usize, radius: f32| {
+            let angle = std::f32::consts::TAU * index as f32 / segments as f32;
+            let (sin, cos) = angle.sin_cos();
+            center + Vec3::new(cos * radius, 0.0, sin * radius)
+        };
+        quad(
+            mesh,
+            [
+                edge(segment, site.radius - 0.13),
+                edge(segment + 1, site.radius - 0.13),
+                edge(segment + 1, site.radius),
+                edge(segment, site.radius),
+            ],
+            color,
+        );
     }
 }
 
@@ -602,6 +653,7 @@ pub struct Hud {
     mesh: Vec<Vertex>,
     hit: Option<Instant>,
     hurt: Option<Instant>,
+    operation_panel: bool,
 }
 
 pub struct HudFrame<'info> {
@@ -612,15 +664,316 @@ pub struct HudFrame<'info> {
     pub status: &'info str,
     pub spawn_protection: Tick,
     pub operation: Option<OperationView<'info>>,
+    pub briefing: Option<&'info Operation>,
     pub interact_key: &'info str,
+    pub kit_keys: [&'info str; 2],
+    pub scope_keys: [&'info str; 2],
+    pub scope: Option<u8>,
     pub replay: Option<(Tick, Tick, bool)>,
     pub diagnostics: bool,
     pub frame_ms: f32,
     pub online: Option<(f32, u64)>,
     pub now: Instant,
+    pub interface_scale: f32,
+    pub high_contrast: bool,
+}
+
+pub struct MenuLayout {
+    scale: f32,
+    width: f32,
+    height: f32,
+    left: f32,
+    top: f32,
+    rows: usize,
+    column_height: usize,
+}
+
+impl MenuLayout {
+    const PANEL_WIDTH: f32 = 684.0;
+    const PANEL_HEIGHT: f32 = 498.0;
+
+    pub fn new(
+        size: PhysicalSize<u32>,
+        rows: usize,
+        column_height: usize,
+        interface_scale: f32,
+    ) -> Self {
+        let pixel_width = size.width.max(1) as f32;
+        let pixel_height = size.height.max(1) as f32;
+        let fit = (pixel_width / (Self::PANEL_WIDTH + 30.0))
+            .min(pixel_height / (Self::PANEL_HEIGHT + 22.0));
+        let scale = (pixel_height / 700.0 * interface_scale).clamp(fit * 0.83, fit);
+        let width = pixel_width / scale;
+        let height = pixel_height / scale;
+        Self {
+            scale,
+            width,
+            height,
+            left: (width - Self::PANEL_WIDTH) * 0.5,
+            top: (height - Self::PANEL_HEIGHT) * 0.5,
+            rows,
+            column_height,
+        }
+    }
+
+    fn row(&self, index: usize) -> [f32; 4] {
+        let mut left = self.left + 20.0;
+        let mut width = Self::PANEL_WIDTH - 40.0;
+        let step = (321.0 / (self.rows - self.column_height) as f32).min(38.0);
+        let slot = if self.column_height > 0 && index < self.column_height * 2 {
+            width = (width - 10.0) * 0.5;
+            left += (index / self.column_height) as f32 * (width + 10.0);
+            index % self.column_height
+        } else {
+            index - self.column_height
+        };
+        [
+            left,
+            self.top + 91.0 + slot as f32 * step,
+            width,
+            step - 4.0,
+        ]
+    }
+
+    pub fn pick(
+        &self,
+        point: PhysicalPosition<f64>,
+        menu: &crate::menu::Menu,
+    ) -> Option<(usize, i32)> {
+        let x = point.x as f32 / self.scale;
+        let y = point.y as f32 / self.scale;
+        (0..self.rows).find_map(|index| {
+            let [left, top, width, height] = self.row(index);
+            if x < left || x >= left + width || y < top || y >= top + height {
+                return None;
+            }
+            let direction = if menu.adjustable(index) && x >= left + width - 72.0 {
+                if x < left + width - 36.0 { -1 } else { 1 }
+            } else {
+                0
+            };
+            Some((index, direction))
+        })
+    }
 }
 
 impl Hud {
+    pub fn preview(&mut self, size: PhysicalSize<u32>, label: &str, index: usize, count: usize) {
+        self.mesh.clear();
+        let width = size.width as f32;
+        let height = size.height as f32;
+        let mut paint = Paint {
+            mesh: &mut self.mesh,
+            width,
+            height,
+            high_contrast: true,
+        };
+        paint.panel([14.0, 14.0, width.min(520.0) - 28.0, 67.0], AQUA);
+        paint.text(
+            27.0,
+            28.0,
+            &format!("{} / {count}  {label}", index + 1),
+            1.25,
+            LIGHT,
+        );
+        paint.text(27.0, 55.0, "LEFT / RIGHT Camera    ESC Exit", 1.0, MUTED);
+    }
+
+    pub fn menu(
+        &mut self,
+        size: PhysicalSize<u32>,
+        menu: &crate::menu::Menu,
+        config: &crate::Config,
+        status: &str,
+        arena: &str,
+        observation: Option<&Observation>,
+    ) {
+        self.mesh.clear();
+        let layout = MenuLayout::new(
+            size,
+            menu.row_count(),
+            menu.control_columns(),
+            config.interface_scale,
+        );
+        let MenuLayout {
+            width,
+            height,
+            left,
+            top,
+            ..
+        } = layout;
+        let mut paint = Paint {
+            mesh: &mut self.mesh,
+            width,
+            height,
+            high_contrast: config.high_contrast,
+        };
+        paint.rect([0.0, 0.0, width, height], [0.01, 0.017, 0.033, 0.73]);
+        paint.rect(
+            [
+                left + 6.0,
+                top + 9.0,
+                MenuLayout::PANEL_WIDTH,
+                MenuLayout::PANEL_HEIGHT,
+            ],
+            [0.002, 0.006, 0.011, 0.52],
+        );
+        paint.panel(
+            [left, top, MenuLayout::PANEL_WIDTH, MenuLayout::PANEL_HEIGHT],
+            AQUA,
+        );
+        paint.rect(
+            [left + 20.0, top + 78.0, MenuLayout::PANEL_WIDTH - 40.0, 1.0],
+            EDGE,
+        );
+        paint.interface_text(left + 25.0, top + 53.0, menu.heading(), 43.0, LIGHT);
+        let observation = menu.result.as_ref().map(|(state, _)| state).or(observation);
+        let summary = if menu.shows_session() {
+            observation.map_or_else(
+                || format!("{arena}  /  {status}"),
+                |state| {
+                    let team = match state.local.team {
+                        Team::Aqua => "Aqua",
+                        Team::Amber => "Amber",
+                    };
+                    format!(
+                        "{team}  /  Round {}  /  {} - {}",
+                        state.round.number, state.round.scores[0], state.round.scores[1]
+                    )
+                },
+            )
+        } else if menu.control_columns() > 0 {
+            "Keyboard and mouse".into()
+        } else {
+            arena.into()
+        };
+        paint.interface_text(left + 25.0, top + 70.0, &summary, 16.0, MUTED);
+        let rows = menu.rows(config);
+        for (index, label) in rows.iter().enumerate() {
+            let [row_x, row_y, row_width, row_height] = layout.row(index);
+            let selected = index == menu.selected;
+            paint.rect(
+                [row_x, row_y, row_width, row_height],
+                if selected {
+                    [0.064, 0.19, 0.25, 1.0]
+                } else if config.high_contrast {
+                    [0.035, 0.047, 0.063, 1.0]
+                } else {
+                    [0.027, 0.044, 0.067, 0.86]
+                },
+            );
+            if selected {
+                paint.rect([row_x, row_y, 3.0, row_height], AQUA);
+            }
+            let baseline = row_y + row_height * 0.5 + 5.0;
+            let text_color = if selected { AQUA } else { LIGHT };
+            if let Some((action, key)) = label.split_once('\t') {
+                paint.interface_text(row_x + 12.0, baseline, action, 20.0, text_color);
+                let key_width = interface_font::width(key, 17.0) + 18.0;
+                let key_x = row_x + row_width - key_width - 8.0;
+                paint.rect(
+                    [key_x, row_y + (row_height - 20.0) * 0.5, key_width, 20.0],
+                    INK,
+                );
+                paint.interface_text(key_x + 9.0, baseline - 0.5, key, 17.0, text_color);
+            } else if let Some((label, value)) = label.split_once("  < ")
+                && menu.adjustable(index)
+            {
+                let value = value.strip_suffix(" >").unwrap_or(value);
+                let right = row_x + row_width;
+                paint.interface_text(row_x + 12.0, baseline, label, 20.0, text_color);
+                paint.interface_text(
+                    right - 86.0 - interface_font::width(value, 20.0),
+                    baseline,
+                    value,
+                    20.0,
+                    LIGHT,
+                );
+                for (offset, glyph) in [(72.0, "<"), (36.0, ">")] {
+                    paint.rect([right - offset, row_y, 1.0, row_height], EDGE);
+                    paint.interface_text(right - offset + 13.0, baseline, glyph, 19.0, AQUA);
+                }
+            } else {
+                let label = interface_font::fit(label, 20.0, row_width - 24.0);
+                paint.interface_text(row_x + 12.0, baseline, &label, 20.0, text_color);
+            }
+        }
+        if menu.shows_session()
+            && let Some(state) = observation
+        {
+            paint.interface_text(
+                left + 25.0,
+                top + 305.0,
+                &format!("Local player #{}", state.local.id),
+                18.0,
+                LIGHT,
+            );
+            for (index, label) in ["AQUA", "AMBER"].into_iter().enumerate() {
+                let roster = state
+                    .roster
+                    .iter()
+                    .filter(|entry| entry.team.index() == index)
+                    .map(|entry| format!("#{}", entry.id))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                paint.interface_text(
+                    left + 25.0,
+                    top + 330.0 + index as f32 * 25.0,
+                    &format!("{label}  {roster}"),
+                    17.0,
+                    [AQUA, AMBER][index],
+                );
+            }
+            if let Some(title) = menu.result.as_ref().map(|(_, title)| *title).or_else(|| {
+                matches!(
+                    state.round.phase,
+                    RoundPhase::Finished | RoundPhase::Between
+                )
+                .then(|| round_result(state, state.round.phase == RoundPhase::Finished))
+            }) {
+                paint.interface_text(left + 25.0, top + 385.0, title, 18.0, LIGHT);
+            }
+            if let Some(account) = state.requisition {
+                paint.interface_text(
+                    left + 25.0,
+                    top + 405.0,
+                    &format!(
+                        "{} CREDITS   ROUND AWARD +{}",
+                        account.credits, account.round_award
+                    ),
+                    16.0,
+                    LIGHT,
+                );
+            }
+        }
+        for (index, line) in menu
+            .message
+            .chars()
+            .take(128)
+            .collect::<Vec<_>>()
+            .chunks(64)
+            .enumerate()
+        {
+            paint.interface_text(
+                left + 25.0,
+                top + 436.0 + index as f32 * 17.0,
+                &line.iter().collect::<String>(),
+                16.0,
+                AMBER,
+            );
+        }
+        paint.rect(
+            [
+                left + 20.0,
+                top + 463.0,
+                MenuLayout::PANEL_WIDTH - 40.0,
+                1.0,
+            ],
+            EDGE,
+        );
+        paint.interface_text(left + 25.0, top + 484.0, menu.footer(), 16.0, MUTED);
+    }
+
     pub fn vertices(&self) -> &[Vertex] {
         &self.mesh
     }
@@ -633,7 +986,8 @@ impl Hud {
 
     pub fn update(&mut self, frame: HudFrame<'_>) {
         self.mesh.clear();
-        let scale = (frame.size.height as f32 / 800.0).clamp(0.62, 2.25);
+        self.operation_panel = false;
+        let scale = (frame.size.height as f32 / 800.0).clamp(0.5, 2.25) * frame.interface_scale;
         let width = frame.size.width as f32 / scale;
         let height = frame.size.height as f32 / scale;
         let mid = width / 2.0;
@@ -642,12 +996,17 @@ impl Hud {
             mesh: &mut self.mesh,
             width,
             height,
+            high_contrast: frame.high_contrast,
         };
         let active = |time: Option<Instant>, ms| {
             time.is_some_and(|time| {
                 frame.now.saturating_duration_since(time) < Duration::from_millis(ms)
             })
         };
+
+        if frame.scope.is_some() {
+            paint.scope_mask();
+        }
 
         if active(self.hurt, 140) {
             paint.rect([0.0, 0.0, width, 9.0], [0.84, 0.14, 0.07, 0.57]);
@@ -753,8 +1112,8 @@ impl Hud {
                 RoundPhase::Live if frame.locked && frame.spawn_protection > 0 => {
                     Some("SPAWN PROTECTED")
                 }
-                RoundPhase::Between => Some(winner(round.winner, false)),
-                RoundPhase::Finished => Some(winner(round.winner, true)),
+                RoundPhase::Between => Some(round_result(observation, false)),
+                RoundPhase::Finished => Some(round_result(observation, true)),
                 _ => None,
             };
             if let Some(phase) = phase {
@@ -762,17 +1121,117 @@ impl Hud {
                 paint.center(91.0, phase, 1.1, LIGHT);
             }
             if let Some(operation) = frame.operation {
+                let before = paint.mesh.len();
                 paint_operation(&mut paint, operation, player.motion, frame.interact_key);
+                self.operation_panel = paint.mesh.len() > before;
+            }
+            if let Some((relay, briefing)) = observation
+                .relay
+                .filter(|relay| relay.version == RELAY_OBJECTIVE_VERSION)
+                .zip(frame.briefing)
+            {
+                let instruction = if relay.cooperative {
+                    format!("CALIBRATE / HOLD {} AT BOTH RELAYS", frame.interact_key)
+                } else if player.team == relay.uplink {
+                    format!("UPLINK / HOLD {} AT RELAYS", frame.interact_key)
+                } else {
+                    "DEFEND BOTH RELAYS".into()
+                };
+                paint.panel([mid - 151.0, 112.0, 302.0, 73.0], team);
+                paint.center(121.0, &instruction, 1.0, LIGHT);
+                for (index, site) in briefing.relays.iter().enumerate() {
+                    let state = if relay.captured[index] {
+                        "CAPTURED".into()
+                    } else if relay.contested[index] {
+                        "CONTESTED".into()
+                    } else {
+                        format!(
+                            "{}%",
+                            relay.progress[index].min(site.hold_ticks()) * 100 / site.hold_ticks()
+                        )
+                    };
+                    paint.center(
+                        141.0 + index as f32 * 17.0,
+                        &format!("{}  {state}", site.label),
+                        1.0,
+                        LIGHT,
+                    );
+                }
+            }
+            if let Some(requisition) = observation.requisition {
+                let line = match requisition.kit {
+                    Some(Kit::Barrier) => format!("BARRIER {}", requisition.barrier),
+                    Some(Kit::Arc) => "ARC KIT".into(),
+                    None => "PULSE KIT".into(),
+                };
+                paint.text(96.0, lower + 8.0, &line, 0.8, MUTED);
+                paint.text(
+                    96.0,
+                    lower + 22.0,
+                    &format!("{} CR", requisition.credits),
+                    1.1,
+                    LIGHT,
+                );
+                let banner = if round.phase == RoundPhase::Warmup && requisition.kit.is_none() {
+                    let [pulse, arc] = frame.kit_keys;
+                    Some(format!(
+                        "{pulse} BARRIER {} CR    {arc} ARC {} CR",
+                        Kit::Barrier.cost(),
+                        Kit::Arc.cost()
+                    ))
+                } else if matches!(round.phase, RoundPhase::Between | RoundPhase::Finished) {
+                    Some(format!("ROUND AWARD +{} CR", requisition.round_award))
+                } else {
+                    None
+                };
+                if let Some(banner) = banner {
+                    let wide = (banner.chars().count() as f32 * 7.36 + 32.0).max(308.0);
+                    paint.panel([mid - wide * 0.5, 195.0, wide, 25.0], team);
+                    paint.center(204.0, &banner, 0.92, LIGHT);
+                }
             }
             if player.alive() && (frame.locked || frame.replay.is_some()) {
                 let center = height / 2.0;
                 let color = if active(self.hit, 150) { AMBER } else { LIGHT };
-                let span = if active(self.hit, 150) { 9.0 } else { 6.0 };
-                paint.rect([mid - 1.0, center - 1.0, 2.0, 2.0], color);
-                for sign in [-1.0, 1.0] {
-                    let horizontal = if sign < 0.0 { -7.0 - span } else { 7.0 };
-                    paint.rect([mid + horizontal, center - 0.75, span, 1.5], color);
-                    paint.rect([mid - 0.75, center + horizontal, 1.5, span], color);
+                let span = if frame.scope.is_some() {
+                    21.0
+                } else if active(self.hit, 150) {
+                    9.0
+                } else {
+                    6.0
+                };
+                for (offset, thickness, tint) in
+                    [(1.0, 3.5, [0.0, 0.0, 0.0, 0.92]), (0.0, 1.5, color)]
+                {
+                    let half = thickness * 0.5;
+                    paint.rect([mid - half, center - half, thickness, thickness], tint);
+                    for start in [-7.0 - span, 7.0] {
+                        paint.rect(
+                            [
+                                mid + start - offset,
+                                center - half,
+                                span + 2.0 * offset,
+                                thickness,
+                            ],
+                            tint,
+                        );
+                        paint.rect(
+                            [
+                                mid - half,
+                                center + start - offset,
+                                thickness,
+                                span + 2.0 * offset,
+                            ],
+                            tint,
+                        );
+                    }
+                }
+                if let Some(zoom) = frame.scope {
+                    let label_y = center + paint.scope_radius() * 0.56;
+                    paint.rect([mid - 24.0, label_y, 48.0, 26.0], INK);
+                    let label = format!("{zoom}×");
+                    let left = mid - interface_font::width(&label, 21.0) * 0.5;
+                    paint.interface_text(left, label_y + 18.0, &label, 21.0, AQUA);
                 }
             }
         }
@@ -782,9 +1241,15 @@ impl Hud {
             let y = height * 0.46;
             let box_width = 388.0_f32.min(width - 32.0);
             paint.panel([mid - box_width / 2.0, y, box_width, 108.0], AQUA);
-            paint.center(y + 16.0, "RUSTSTRIKE", 3.1, LIGHT);
-            paint.center(y + 55.0, "CLICK TO CAPTURE MOUSE", 1.28, AQUA);
-            paint.center(y + 80.0, "ESC RELEASES THE CURSOR", 1.0, MUTED);
+            let [aim, cycle] = frame.scope_keys;
+            paint.center(y + 17.0, "Click to capture mouse", 2.05, LIGHT);
+            paint.center(
+                y + 53.0,
+                &format!("Hold {aim} to aim  /  {cycle} switches zoom"),
+                1.2,
+                AQUA,
+            );
+            paint.center(y + 80.0, "Esc opens the session menu", 1.1, MUTED);
         }
         if let Some((tick, end, paused)) = frame.replay {
             let y = height - 129.0;
@@ -842,6 +1307,10 @@ impl Hud {
             }
         }
     }
+
+    pub fn has_operation_panel(&self) -> bool {
+        self.operation_panel
+    }
 }
 
 fn paint_operation(
@@ -870,22 +1339,35 @@ fn paint_operation(
     }
 
     let [first, second] = operation.active_relays;
-    let checklist = format!(
-        "A {}    B {}    EVAC {}",
-        if first { "ONLINE" } else { "OFFLINE" },
-        if second { "ONLINE" } else { "OFFLINE" },
-        if first && second { "OPEN" } else { "LOCKED" },
-    );
+    let extraction_open = operation.briefing.extraction_open(operation.active_relays);
+    let checklist = match operation.briefing.mode {
+        OperationMode::Retrieval if extraction_open => {
+            "SAMPLE SECURED - RETURN TO QUAY GATE".into()
+        }
+        OperationMode::Retrieval => "RETRIEVE ONE SAMPLE - STAY ALIVE".into(),
+        OperationMode::Relays => format!(
+            "A {}    B {}    EVAC {}",
+            if first { "ONLINE" } else { "OFFLINE" },
+            if second { "ONLINE" } else { "OFFLINE" },
+            if extraction_open { "OPEN" } else { "LOCKED" },
+        ),
+    };
     paint.center(124.0, &checklist, 1.05, LIGHT);
     if let Some(index) = operation.nearby_site {
         let site = operation.briefing.sites().nth(index).expect("valid site");
-        let action = if index == 2 { "EXTRACT" } else { "ACTIVATE" };
-        paint.center(
-            142.0,
-            &format!("HOLD {bind} TO {action} - {}S", site.hold_seconds),
-            1.08,
-            AQUA,
-        );
+        let action = if index == 2 {
+            "EXTRACT"
+        } else if operation.briefing.mode == OperationMode::Retrieval {
+            "RETRIEVE"
+        } else {
+            "ACTIVATE"
+        };
+        let hint = if operation.contested {
+            "CONTESTED - CLEAR THE SITE".into()
+        } else {
+            format!("HOLD {bind} TO {action} - {}S", site.hold_seconds)
+        };
+        paint.center(142.0, &hint, 1.08, AQUA);
         paint.rect([left + 21.0, 161.0, width - 42.0, 4.0], EDGE);
         paint.rect(
             [left + 21.0, 161.0, (width - 42.0) * operation.progress, 4.0],
@@ -895,10 +1377,10 @@ fn paint_operation(
     }
 
     let site = match [first, second] {
-        [true, true] => &operation.briefing.extraction,
+        _ if extraction_open => &operation.briefing.extraction,
         [false, true] => &operation.briefing.relays[0],
         [true, false] => &operation.briefing.relays[1],
-        [false, false] => operation
+        _ => operation
             .briefing
             .relays
             .iter()
@@ -943,7 +1425,15 @@ fn paint_operation(
     );
 }
 
-fn winner(team: Option<Team>, finished: bool) -> &'static str {
+pub(super) fn round_result(state: &Observation, finished: bool) -> &'static str {
+    let team = state.round.winner;
+    if state.relay.is_some_and(|relay| relay.cooperative) {
+        return if team == Some(Team::Aqua) {
+            "CALIBRATION COMPLETE"
+        } else {
+            "CALIBRATION EXPIRED"
+        };
+    }
     match (team, finished) {
         (Some(Team::Aqua), true) => "AQUA WINS MATCH",
         (Some(Team::Amber), true) => "AMBER WINS MATCH",
@@ -957,9 +1447,66 @@ struct Paint<'mesh> {
     mesh: &'mesh mut Vec<Vertex>,
     width: f32,
     height: f32,
+    high_contrast: bool,
 }
 
 impl Paint<'_> {
+    fn interface_text(&mut self, left: f32, baseline: f32, text: &str, size: f32, color: Color) {
+        let color = if self.high_contrast && color == MUTED {
+            LIGHT
+        } else {
+            color
+        };
+        interface_font::draw(text, left, baseline, size, |rect, alpha| {
+            self.rect(rect, [color[0], color[1], color[2], color[3] * alpha]);
+        });
+    }
+
+    fn scope_radius(&self) -> f32 {
+        self.width.min(self.height) * 0.42
+    }
+
+    fn scope_mask(&mut self) {
+        let half_width = self.width * 0.5;
+        let half_height = self.height * 0.5;
+        let radius = self.scope_radius();
+        let corner = half_height.atan2(half_width);
+        let corners = [
+            corner,
+            std::f32::consts::PI - corner,
+            std::f32::consts::PI + corner,
+            std::f32::consts::TAU - corner,
+            std::f32::consts::TAU + corner,
+        ];
+        for pair in corners.windows(2) {
+            for segment in 0..16 {
+                let ray = |step: i32| {
+                    let angle = pair[0] + (pair[1] - pair[0]) * step as f32 / 16.0;
+                    let (vertical, horizontal) = angle.sin_cos();
+                    let border = (half_width / horizontal.abs()).min(half_height / vertical.abs());
+                    [radius - 2.0, radius, border].map(|distance| {
+                        self.point(
+                            half_width + horizontal * distance,
+                            half_height + vertical * distance,
+                        )
+                    })
+                };
+                let [inner, rim, outer] = ray(segment);
+                let [next_inner, next_rim, next_outer] = ray(segment + 1);
+                quad(
+                    self.mesh,
+                    [rim, outer, next_outer, next_rim],
+                    [0.008, 0.014, 0.025, 0.91],
+                );
+                quad(
+                    self.mesh,
+                    [inner, rim, next_rim, next_inner],
+                    [0.10, 0.24, 0.31, 0.9],
+                );
+            }
+        }
+    }
+
     fn point(&self, x: f32, y: f32) -> Vec3 {
         Vec3::new(2.0 * x / self.width - 1.0, 1.0 - 2.0 * y / self.height, 0.0)
     }
@@ -977,42 +1524,29 @@ impl Paint<'_> {
 
     fn panel(&mut self, rect: [f32; 4], accent: Color) {
         let [x, y, width, height] = rect;
-        self.rect(rect, INK);
+        self.rect(
+            rect,
+            if self.high_contrast {
+                [0.0, 0.0, 0.0, 1.0]
+            } else {
+                INK
+            },
+        );
         self.rect([x, y, width, 1.0], EDGE);
         self.rect([x, y, 25.0, 2.0], accent);
         self.rect([x + width - 14.0, y + height - 1.0, 14.0, 1.0], accent);
     }
 
     fn text(&mut self, x: f32, y: f32, text: &str, scale: f32, color: Color) {
-        for (index, letter) in text.chars().take(64).enumerate() {
-            let Some(bitmap) = BASIC_FONTS.get(letter).or_else(|| BASIC_FONTS.get('?')) else {
-                continue;
-            };
-            for (row, bits) in bitmap.into_iter().enumerate() {
-                for pixel in 0..8 {
-                    if bits & (1 << pixel) != 0 {
-                        self.rect(
-                            [
-                                x + (index * 8 + pixel) as f32 * scale,
-                                y + row as f32 * scale,
-                                scale,
-                                scale,
-                            ],
-                            color,
-                        );
-                    }
-                }
-            }
-        }
+        let size = 13.0 * scale;
+        let text = interface_font::fit(text, size, self.width - x - 12.0);
+        self.interface_text(x, y + 8.0 * scale, &text, size, color);
     }
 
     fn center(&mut self, y: f32, text: &str, scale: f32, color: Color) {
-        self.text(
-            (self.width - text.chars().count() as f32 * 8.0 * scale) * 0.5,
-            y,
-            text,
-            scale,
-            color,
-        );
+        let size = 13.0 * scale;
+        let text = interface_font::fit(text, size, self.width - 24.0);
+        let left = (self.width - interface_font::width(&text, size)) * 0.5;
+        self.interface_text(left, y + scale * 8.0, &text, size, color);
     }
 }
