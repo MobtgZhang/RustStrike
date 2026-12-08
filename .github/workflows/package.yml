@@ -1,0 +1,44 @@
+name: Package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+          - os: windows-2025
+            platform: windows-x86_64
+          - os: macos-15
+            platform: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Install ALSA headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev
+      - run: cargo build --release --locked --workspace
+      - run: python scripts/package.py ${{ matrix.platform }}
+      - run: python scripts/package.py ${{ matrix.platform }} --output repeated.tar.gz
+      - run: python scripts/verify_package.py ruststrike-${{ matrix.platform }}.tar.gz repeated.tar.gz
+      - name: Verify eight concurrent players
+        if: runner.os == 'Linux'
+        run: python scripts/verify_load.py target/release/ruststrike-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ruststrike-${{ matrix.platform }}
+          path: ruststrike-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error

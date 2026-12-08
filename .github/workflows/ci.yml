@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust Stable
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libvulkan1 mesa-vulkan-drivers vulkan-validationlayers xvfb xauth
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo check --locked --workspace
+      - name: Verify original maps
+        run: cargo run --locked -p ruststrike-gameplay --example check_arena -- assets/maps/relay-9.toml assets/maps/switchyard.toml assets/maps/furnace-quay.toml
+      - name: Verify the SDK test environment
+        run: cargo run --locked -p ruststrike-api --example online_peer -- --local
+      - name: Exercise Vulkan presentation and resize
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -o pipefail
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          export VK_LAYER_VALIDATE_SYNC=1
+          timeout 60s xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET cargo run --locked -p ruststrike-client -- --mute --validation --smoke-frames 40 --smoke-resize 2>&1 | tee vulkan-smoke.log
+          ! grep -Ei 'VUID-|validation.*unavailable' vulkan-smoke.log
+  dependency-audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install cargo-audit --version 0.23.0 --locked
+      - run: cargo audit --deny warnings
