@@ -66,16 +66,6 @@ cargo run --locked -p ruststrike-client -- --replay match.jsonl
 
 Use `Ctrl+C` or `--ticks` to finish a recording cleanly. Supply new paths for replay and metrics outputs. In playback, press `Space` to pause and use the left and right arrows to seek five seconds.
 
-## Architecture Screenshots
-
-The gallery shows `uname -srm` on a native Linux x86-64 host and in three Linux guests booted with QEMU. The output identifies each kernel and machine architecture. See the [verification guide](docs/development/verification.md) for RustStrike build and runtime coverage.
-
-| x86-64 · Native Linux | AArch64 · QEMU Linux guest |
-| --- | --- |
-| ![Native Linux terminal showing uname -srm and x86_64](assets/uname-x86_64.png) | ![QEMU Linux guest terminal showing uname -srm and aarch64](assets/uname-aarch64.png) |
-| **RISC-V 64 · QEMU Linux guest** | **LoongArch64 · QEMU Linux guest** |
-| ![QEMU Linux guest terminal showing uname -srm and riscv64](assets/uname-riscv64.png) | ![QEMU Linux guest terminal showing uname -srm and loongarch64](assets/uname-loongarch64.png) |
-
 ## Documentation
 
 - [Architecture and Vulkan renderer](docs/architecture/overview.md)
