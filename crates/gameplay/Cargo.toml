@@ -1,0 +1,19 @@
+[package]
+name = "ruststrike-gameplay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+glam.workspace = true
+ruststrike-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+toml.workspace = true
+
+[[bench]]
+name = "simulation"
+harness = false

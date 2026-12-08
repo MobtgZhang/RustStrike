@@ -1,0 +1,57 @@
+version = 1
+name = "Switchyard"
+bounds = { min = [-18.0, 0.0, -19.0], max = [18.0, 9.0, 19.0] }
+training_target = [0.0, 0.0, 8.0]
+
+[[spawns]]
+position = [0.0, 0.0, 14.0]
+yaw = 0.0
+team = "Aqua"
+[[spawns]]
+position = [5.0, 0.0, 15.0]
+yaw = -0.15
+team = "Aqua"
+[[spawns]]
+position = [0.0, 0.0, -14.0]
+yaw = 3.14
+team = "Amber"
+[[spawns]]
+position = [-5.0, 0.0, -15.0]
+yaw = 2.99
+team = "Amber"
+
+[[solids]]
+bounds = { min = [-18.0, 0.0, -19.0], max = [-17.4, 4.0, 19.0] }
+material = "concrete"
+[[solids]]
+bounds = { min = [17.4, 0.0, -19.0], max = [18.0, 4.0, 19.0] }
+material = "concrete"
+[[solids]]
+bounds = { min = [-17.4, 0.0, 18.4], max = [17.4, 4.0, 19.0] }
+material = "aqua"
+[[solids]]
+bounds = { min = [-17.4, 0.0, -19.0], max = [17.4, 4.0, -18.4] }
+material = "amber"
+[[solids]]
+bounds = { min = [-7.0, 0.0, -2.8], max = [7.0, 3.2, 2.8] }
+material = "copper"
+[[solids]]
+bounds = { min = [-10.0, 0.0, 5.0], max = [-7.0, 2.0, 10.0] }
+material = "concrete"
+[[solids]]
+bounds = { min = [7.0, 0.0, -10.0], max = [10.0, 2.0, -5.0] }
+material = "concrete"
+[[solids]]
+bounds = { min = [9.0, 0.0, 3.6], max = [12.0, 0.85, 6.3] }
+material = "aqua"
+[[ramps]]
+bounds = { min = [9.0, 0.0, 6.3], max = [12.0, 0.85, 9.8] }
+rises = "neg_z"
+material = "slate"
+[[solids]]
+bounds = { min = [-12.0, 0.0, -6.3], max = [-9.0, 0.85, -3.6] }
+material = "amber"
+[[ramps]]
+bounds = { min = [-12.0, 0.0, -9.8], max = [-9.0, 0.85, -6.3] }
+rises = "pos_z"
+material = "slate"

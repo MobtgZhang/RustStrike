@@ -1,0 +1,98 @@
+version = 1
+name = "Relay 9"
+bounds = { min = [-27.0, 0.0, -19.0], max = [27.0, 12.0, 19.0] }
+training_target = [0.0, 0.0, 7.0]
+
+[[spawns]]
+position = [0.0, 0.0, 14.0]
+yaw = 0.0
+team = "Aqua"
+[[spawns]]
+position = [-4.0, 0.0, 15.0]
+yaw = 0.0
+team = "Aqua"
+[[spawns]]
+position = [4.0, 0.0, 15.0]
+yaw = 0.0
+team = "Aqua"
+[[spawns]]
+position = [10.0, 0.0, 15.0]
+yaw = -0.12
+team = "Aqua"
+[[spawns]]
+position = [0.0, 0.0, -14.0]
+yaw = 3.14
+team = "Amber"
+[[spawns]]
+position = [-4.0, 0.0, -15.0]
+yaw = 3.14
+team = "Amber"
+[[spawns]]
+position = [4.0, 0.0, -15.0]
+yaw = 3.14
+team = "Amber"
+[[spawns]]
+position = [-10.0, 0.0, -15.0]
+yaw = 3.02
+team = "Amber"
+
+[[solids]]
+bounds = { min = [-27.0, 0.0, -19.0], max = [-26.3, 4.0, 19.0] }
+material = "concrete"
+[[solids]]
+bounds = { min = [26.3, 0.0, -19.0], max = [27.0, 4.0, 19.0] }
+material = "concrete"
+[[solids]]
+bounds = { min = [-26.3, 0.0, -19.0], max = [26.3, 4.0, -18.3] }
+material = "amber"
+[[solids]]
+bounds = { min = [-26.3, 0.0, 18.3], max = [26.3, 4.0, 19.0] }
+material = "aqua"
+
+[[solids]]
+bounds = { min = [-4.7, 0.0, -2.0], max = [4.7, 3.9, 2.0] }
+material = "slate"
+[[solids]]
+bounds = { min = [-2.0, 3.9, -1.5], max = [2.0, 8.0, 1.5] }
+material = "ceramic"
+[[solids]]
+bounds = { min = [-0.25, 8.0, -0.25], max = [0.25, 11.5, 0.25] }
+material = "aqua"
+[[solids]]
+bounds = { min = [-10.4, 0.0, -8.0], max = [-8.7, 2.8, 0.0] }
+material = "copper"
+[[solids]]
+bounds = { min = [8.7, 0.0, 0.0], max = [10.4, 2.8, 8.0] }
+material = "copper"
+[[solids]]
+bounds = { min = [-7.5, 0.0, 9.0], max = [-5.8, 1.25, 12.0] }
+material = "aqua"
+[[solids]]
+bounds = { min = [5.8, 0.0, -12.0], max = [7.5, 1.25, -9.0] }
+material = "amber"
+[[solids]]
+bounds = { min = [-19.0, 0.0, 1.4], max = [-11.0, 1.7, 3.4] }
+material = "slate"
+[[ramps]]
+bounds = { min = [-16.0, 0.0, 3.4], max = [-11.0, 1.7, 7.6] }
+rises = "neg_z"
+material = "ceramic"
+[[solids]]
+bounds = { min = [11.0, 0.0, -3.4], max = [19.0, 1.7, -1.4] }
+material = "slate"
+[[ramps]]
+bounds = { min = [11.0, 0.0, -7.6], max = [16.0, 1.7, -3.4] }
+rises = "pos_z"
+material = "ceramic"
+[[solids]]
+bounds = { min = [-24.5, 0.0, -10.7], max = [-20.3, 3.6, -3.7] }
+material = "copper"
+[[solids]]
+bounds = { min = [20.3, 0.0, 3.7], max = [24.5, 3.6, 10.7] }
+material = "copper"
+[[solids]]
+bounds = { min = [-21.0, 0.0, 10.5], max = [-16.0, 2.2, 13.0] }
+material = "concrete"
+[[solids]]
+bounds = { min = [16.0, 0.0, -13.0], max = [21.0, 2.2, -10.5] }
+material = "concrete"

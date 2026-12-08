@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/gameplay", "crates/api", "apps/client", "apps/dedicated-server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+env_logger = "0.11"
+glam = { version = "0.30", features = ["serde"] }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+toml = "0.8"
+ruststrike-core = { path = "crates/core" }
+ruststrike-gameplay = { path = "crates/gameplay" }
+ruststrike-api = { path = "crates/api" }
+
+[profile.release]
+lto = "thin"
