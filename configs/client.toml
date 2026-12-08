@@ -1,0 +1,18 @@
+sensitivity = 0.0019
+fov = 73.0
+width = 1280
+height = 800
+volume = 0.45
+
+[bindings]
+forward = "KeyW"
+back = "KeyS"
+left = "KeyA"
+right = "KeyD"
+jump = "Space"
+crouch = "ControlLeft"
+walk = "ShiftLeft"
+reload = "KeyR"
+pulse = "Digit1"
+arc = "Digit2"
+interact = "KeyE"
