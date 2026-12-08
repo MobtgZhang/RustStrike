@@ -1,0 +1,12 @@
+listen = "127.0.0.1:4000"
+mode = "public"
+handshake_timeout_ms = 3000
+idle_timeout_ms = 5000
+rejoin_window_ms = 15000
+# rule_mod = "../assets/mods/short-match.wasm"
+
+[rules]
+warmup_ticks = 120
+round_ticks = 5400
+between_ticks = 240
+score_limit = 5
