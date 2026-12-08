@@ -1,0 +1,15 @@
+name: Bug report
+description: Report a reproducible client, server, or tool issue
+body:
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce and actual result
+      placeholder: Include the build version, OS, Vulkan driver, and map.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and expected result
+      description: Remove IP addresses, tokens, and private replay data before sharing logs publicly.

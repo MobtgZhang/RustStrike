@@ -1,0 +1,13 @@
+name: Feature request
+description: Propose a feature for the game, tools, or SDK
+body:
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Goal and acceptance criteria
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Affected modules, platforms, and compatibility
