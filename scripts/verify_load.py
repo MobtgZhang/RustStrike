@@ -11,7 +11,7 @@ from collections import Counter, deque
 
 INPUTS_PER_PLAYER = 600
 TICK_HZ = 60
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 DEFAULT_MAP = Path(__file__).resolve().parent.parent / "assets/maps/relay-9.toml"
 
 
@@ -19,7 +19,7 @@ async def receive(reader, expected_type):
     size, = struct.unpack(">I", await reader.readexactly(4))
     message = json.loads(await reader.readexactly(size))
     if message["version"] != PROTOCOL_VERSION or message["type"] != expected_type:
-        raise RuntimeError(f"expected a v1 {expected_type} frame, received {message['type']}")
+        raise RuntimeError(f"expected a v{PROTOCOL_VERSION} {expected_type} frame, received {message['type']}")
     return message
 
 

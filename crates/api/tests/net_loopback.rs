@@ -119,8 +119,10 @@ fn moving_target_latency_baseline() -> anyhow::Result<()> {
             .find(|player| player.id == mover_id)
             .unwrap();
         let delta = target.position - seen.observation.local.motion.position;
+        thread::sleep(Duration::from_millis(80));
         let started = Instant::now();
         let input = PlayerInput {
+            view_tick: Some(seen.observation.tick),
             yaw: delta.x.atan2(-delta.z),
             fire: true,
             ..PlayerInput::default()
@@ -138,6 +140,10 @@ fn moving_target_latency_baseline() -> anyhow::Result<()> {
             age.unwrap_or_default(),
             started.elapsed().as_secs_f64() * 1000.0
         );
+        assert!(
+            matches!(shot.kind,EventKind::Shot{sample_tick,..} if sample_tick==seen.observation.tick)
+        );
+        assert!(hit);
         run.join().expect("movement worker panicked")?;
         Ok((seen.observation, input, shot.tick))
     })?;
@@ -167,6 +173,7 @@ fn moving_target_latency_baseline() -> anyhow::Result<()> {
         matches!(event.kind, EventKind::Damage { attacker, victim, .. } if attacker == observer_id && victim == mover_id)
     });
     println!("historical offline branch: hit={hit}");
+    assert!(hit);
     Ok(())
 }
 

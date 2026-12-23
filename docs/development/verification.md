@@ -12,6 +12,19 @@ cargo bench --locked -p ruststrike-gameplay --bench simulation
 
 The benchmark reports server tick percentiles, observation and serialization time, map loading, and maximum observation size. The client `--metrics frames.csv` export includes frame intervals, resolution, server tick, visible players, local position, and input acknowledgment latency. The server `--metrics metrics.jsonl` export includes tick timing, connections, inputs, maximum snapshot size, and per-session traffic. Tick work percentiles use 100 µs histogram buckets, with the estimates bounded by the maximum observed tick work. Map rotation resets the histogram. Unix memory can be measured with `/usr/bin/time -v`.
 
+## Combat regression suite
+
+Use matching v2 clients and servers. Earlier v1 compatibility and latency figures below describe historical builds.
+
+On December 23, 2026, the suite checked 600 Furnace Quay simulation steps and 1,000 seeded opening shots at a target moving laterally at 6.8 m/s at 30 m. All samples matched the current observation and all opening shots hit. On Breakwater, six seeds ran for 3,600 ticks each with four and eight bots. The longest route stalls were one and seven ticks respectively. The test excludes guards without a route. The isolated near-range tests use stationary targets. All three difficulties hit every opening shot at 8 and 16 m in those tests.
+
+```sh
+cargo test --locked -p ruststrike-gameplay -p ruststrike-client --no-default-features -- --nocapture
+cargo test --locked -p ruststrike-api --test net_loopback moving_target_latency_baseline -- --ignored --nocapture
+```
+
+The second command delays submission by 80 ms. The test compares the authoritative hit and sample tick with an offline branch. For graphics tests request 1, 2 or 4 samples via `RUSTSTRIKE_MSAA` and check the selected count in the log. The offline press metric covers application receipt through presentation submission.
+
 ## Runtime Smoke Tests
 
 Run the production SDK protocol against an isolated server.
@@ -82,6 +95,8 @@ The graphical client built from `5c72bb1` and the P0 client joined the same P0 e
 
 ### Moving-Target Baseline
 
+These figures use the v1 revision. To reproduce them use the test from that revision. The v2 test adds an 80 ms wait on its own, so adding the original network delay can put the observation outside the eight-tick window.
+
 ```sh
 cargo test --locked -p ruststrike-api --test net_loopback moving_target_latency_baseline -- --ignored --nocapture
 ```
@@ -95,7 +110,7 @@ Repeat with the compiled test in an isolated Linux network namespace. Bring up l
 
 Five additional trials at each latency reproduced the hit counts after validating the exact pre-shot round from replay. The repeated loopback runs measured an age of one tick and a shot-event delay of 16.5–18.6 ms. The delayed runs measured six ticks and 92.8–103.3 ms.
 
-The experiment isolates one lateral movement and sight-line case. Its eight-tick limit covers the observed 100–117 ms snapshot age. Treat 133 ms as an experimental sample cap. A live implementation needs server-owned timing, an active-round lower bound, and validation of stale, future, and invalid timing claims. Compare open movement, steps, occlusion, rejoin, and round transitions at both network conditions and inspect the result from the target's view. Ratify a fairness budget with human playtests and replay tests before enabling rewind. Current builds resolve hits against the server's current state.
+The experiment isolates one lateral movement and sight-line case. Its eight-tick limit covers the observed 100–117 ms snapshot age. Treat 133 ms as an experimental sample cap. A live implementation needs server-owned timing, an active-round lower bound, and validation of stale, future, and invalid timing claims. Compare open movement, steps, occlusion, rejoin, and round transitions at both network conditions and inspect the result from the target's view. Ratify a fairness budget with human playtests and replay tests before enabling rewind. The v1 builds in this experiment resolved hits against the current server state. The v2 policy is documented in the [protocol guide](../api/v1.md).
 
 ## P1 Qualification
 
