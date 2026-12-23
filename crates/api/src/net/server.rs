@@ -603,12 +603,15 @@ impl DedicatedServer {
                 }
                 None => Vec::new(),
             };
-            for event in events.iter().filter(|event| event.visible_to(id)) {
+            for event in events
+                .iter()
+                .filter_map(|event| self.game.event_for(id, event))
+            {
                 if pending.len() == EVENT_LIMIT {
                     peer.event_overflow = true;
                     break;
                 }
-                pending.push(event.clone());
+                pending.push(event);
             }
             if !peer.event_overflow {
                 self.metrics.snapshots_generated += 1;
@@ -717,6 +720,12 @@ impl Session {
             if sequence <= pending_sequence {
                 return InputStatus::Stale;
             }
+            if pending.fire && !input.fire {
+                input.fire = true;
+                input.view_tick = pending.view_tick;
+                input.yaw = pending.yaw;
+                input.pitch = pending.pitch;
+            }
             input.jump |= pending.jump;
             input.reload |= pending.reload;
             input.select = input.select.or(pending.select);
@@ -739,6 +748,8 @@ impl Session {
                 tick,
                 PlayerInput {
                     reload: false,
+                    fire: false,
+                    view_tick: None,
                     select: None,
                     ..input
                 },
@@ -814,6 +825,32 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalesced_tap_keeps_aim_and_fires_only_once() {
+        let mut s = Session::new();
+        let tap = PlayerInput {
+            fire: true,
+            yaw: 0.7,
+            pitch: 0.4,
+            view_tick: Some(5),
+            ..Default::default()
+        };
+        s.offer_input(1, tap);
+        s.offer_input(
+            2,
+            PlayerInput {
+                forward: 1.,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            s.input_for_tick(8),
+            Some(PlayerInput { forward: 1., ..tap })
+        );
+        let held = s.input_for_tick(9).unwrap();
+        assert!(!held.fire && held.view_tick.is_none() && held.forward == 1.);
+    }
 
     #[test]
     fn rotation_updates_capacity_and_fingerprint_on_the_same_listener() -> Result<()> {

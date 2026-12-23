@@ -89,6 +89,9 @@ struct Args {
     smoke_frames: Option<u32>,
     #[arg(long)]
     metrics: Option<PathBuf>,
+    /// Draw the damage volumes of visible actors for calibration.
+    #[arg(long)]
+    hitboxes: bool,
     #[arg(long, requires = "smoke_frames")]
     smoke_resize: bool,
     /// Simulate one Vulkan draw failure and verify that presentation resumes.
@@ -435,6 +438,7 @@ struct Input {
     down: HashSet<Binding>,
     yaw: f32,
     pitch: f32,
+    fire_pressed: Option<Instant>,
     jump: bool,
     reload: bool,
     select: Option<Weapon>,
@@ -450,6 +454,7 @@ impl Input {
             down: HashSet::new(),
             yaw: 0.0,
             pitch: 0.0,
+            fire_pressed: None,
             jump: false,
             reload: false,
             select: None,
@@ -466,6 +471,7 @@ impl Input {
 
     fn clear(&mut self) {
         self.down.clear();
+        self.fire_pressed = None;
         self.jump = false;
         self.reload = false;
         self.select = None;
@@ -481,7 +487,8 @@ impl Input {
             jump: jump || self.held(Control::Jump),
             crouch: self.held(Control::Crouch),
             walk: self.held(Control::Walk),
-            fire: self.held(Control::Fire),
+            fire: self.fire_pressed.take().is_some() || self.held(Control::Fire),
+            view_tick: None,
             reload: std::mem::take(&mut self.reload),
             select: self.select.take(),
             interact: self.interacting(),
@@ -516,6 +523,7 @@ impl Input {
             .into_iter()
             .find(|action| self.bindings[*action as usize] == binding)
         {
+            Some(Control::Fire) => self.fire_pressed = Some(Instant::now()),
             Some(Control::Jump) => self.jump = true,
             Some(Control::Reload) => self.reload = true,
             Some(Control::Pulse) => self.select = Some(Weapon::Pulse),
@@ -601,6 +609,7 @@ struct App {
     locked: bool,
     validation: bool,
     diagnostics: bool,
+    hitboxes: bool,
     next_tick: Instant,
     last_present: Option<Instant>,
     duration_ms: f32,
@@ -834,8 +843,10 @@ impl App {
         {
             self.next_tick = now + STEP;
         }
+        let mut feedback_started = None;
         let mut steps = 0;
         while now >= self.next_tick && steps < 5 {
+            let pressed = self.input.fire_pressed;
             let mut input = self.input.sample();
             if !self.locked {
                 input = PlayerInput {
@@ -844,9 +855,23 @@ impl App {
                     ..PlayerInput::default()
                 };
             }
+            if input.fire
+                && let Some(view) = self.session.observation()
+            {
+                log::debug!(
+                    "trigger view={} age_ms={:?} positions={:?}",
+                    view.tick,
+                    pressed.map(|at| at.elapsed().as_secs_f64() * 1000.),
+                    view.visible
+                        .iter()
+                        .map(|p| (p.id, p.position))
+                        .collect::<Vec<_>>()
+                );
+            }
             let interact = self.locked && self.input.interacting();
             let update = self.session.tick(&self.arena, input, interact, now)?;
             if let Some(motion) = update.reset_aim {
+                self.input.clear();
                 self.input.sync_aim(motion);
             }
             for event in update.events {
@@ -858,38 +883,56 @@ impl App {
                     continue;
                 };
                 match event.kind {
-                    EventKind::Shot { player, .. } if player == local => {
+                    EventKind::Shot {
+                        player,
+                        impact,
+                        surface,
+                        origin,
+                        aim,
+                        direction,
+                        sample_tick,
+                    } if player == local => {
+                        log::debug!(
+                            "shot tick={} view={} aim={:?} ray={direction:?} origin={origin:?} contact={surface:?} impact={impact:?}",
+                            event.tick,
+                            sample_tick,
+                            aim
+                        );
+                        if self.session.network_info().is_none()
+                            && !self.session.is_replay()
+                            && pressed.is_some()
+                        {
+                            feedback_started = pressed;
+                        }
+                        self.scene.impact(now, impact, surface);
+                        self.hud.shot(now, surface);
                         self.audio.play(audio::Cue::Fire);
                         self.viewmodel.fire(now);
                     }
-                    EventKind::Shot { player, .. } => {
-                        if let Some(observation) = self.session.observation()
-                            && let Some(emitter) =
-                                observation.visible.iter().find(|actor| actor.id == player)
-                        {
-                            let motion = observation.local.motion;
-                            let offset = emitter.position - motion.position;
-                            let right = Vec3::new(motion.yaw.cos(), 0.0, motion.yaw.sin());
-                            let pan = offset
-                                .with_y(0.0)
-                                .normalize_or_zero()
-                                .dot(right)
-                                .clamp(-1.0, 1.0)
-                                * 0.8;
-                            self.audio.play_panned(
-                                audio::Cue::Fire,
-                                pan,
-                                0.65 / (1.0 + offset.length() / 12.0),
-                            );
-                        }
+                    EventKind::Gunshot {
+                        sector,
+                        volume,
+                        elevation,
+                    } => {
+                        let angle = sector as f32 * std::f32::consts::PI / 8. - self.input.yaw;
+                        self.audio.play_panned(
+                            audio::Cue::Fire,
+                            angle.sin() * 0.86,
+                            volume as f32 * 0.01,
+                        );
+                        self.hud.sound(now, sector, elevation);
                     }
-                    EventKind::Damage { attacker, .. } if attacker == local => {
+                    EventKind::Damage {
+                        attacker, critical, ..
+                    } if attacker == local => {
                         self.audio.play(audio::Cue::Hit);
-                        self.hud.hit();
+                        self.hud.hit(now, critical);
                     }
-                    EventKind::Damage { victim, .. } if victim == local => {
+                    EventKind::Damage {
+                        victim, bearing, ..
+                    } if victim == local => {
                         self.audio.play(audio::Cue::Hurt);
-                        self.hud.hurt();
+                        self.hud.hurt(now, bearing);
                     }
                     EventKind::Reload { player } if player == local => {
                         self.audio.play(audio::Cue::Reload)
@@ -977,8 +1020,14 @@ impl App {
             160.0,
         );
         let operation = self.session.operation();
-        self.scene
-            .update(&self.session.visible(now), eye, operation);
+        self.scene.update(
+            &self.arena,
+            self.session.visible(),
+            self.hitboxes,
+            now,
+            eye,
+            operation,
+        );
         self.scene.animate(
             &self.catalog,
             &self.landmarks,
@@ -1012,6 +1061,9 @@ impl App {
                 self.input.label(Control::CycleZoom),
             ],
             scope,
+            fov: aimed_fov(self.config.fov, scope.unwrap_or(1)),
+            pitch,
+            yaw,
             replay: self.session.replay_info(),
             diagnostics: self.diagnostics,
             frame_ms: self.duration_ms,
@@ -1105,12 +1157,15 @@ impl App {
                     .map_or(0.0, |(latency, _)| latency);
                 let draw_ms = draw_at.elapsed().as_secs_f64() * 1000.0;
                 let upload = display.renderer.upload_profile();
+                let click_ms = feedback_started.map_or_else(String::new, |at| {
+                    format!("{:.3}", at.elapsed().as_secs_f64() * 1000.)
+                });
                 let gpu_ms = upload
                     .gpu_ms_previous
                     .map_or_else(String::new, |ms| format!("{ms:.3}"));
                 writeln!(
                     metrics,
-                    "{},{interval_ms:.3},{},{},{tick},{visible},{health},{:.3},{:.3},{:.3},{ack_ms:.3},{cpu_before_draw_ms:.3},{draw_ms:.3},{},{:.3},{},{gpu_ms}",
+                    "{},{interval_ms:.3},{},{},{tick},{visible},{health},{:.3},{:.3},{:.3},{ack_ms:.3},{cpu_before_draw_ms:.3},{draw_ms:.3},{},{:.3},{},{gpu_ms},{click_ms}",
                     self.frames,
                     size.width,
                     size.height,
@@ -1122,6 +1177,7 @@ impl App {
                     u8::from(upload.vertex_buffer_allocated),
                 )?;
             }
+            self.session.mark_presented();
             if self.smoke_resize
                 && self
                     .smoke_frames
@@ -1438,7 +1494,7 @@ fn main() -> Result<()> {
             );
             writeln!(
                 writer,
-                "frame,interval_ms,width,height,server_tick,visible_players,health,x,y,z,ack_ms,cpu_before_draw_ms,draw_ms,uploaded_bytes,upload_ms,vertex_buffer_allocated,gpu_ms_previous"
+                "frame,interval_ms,width,height,server_tick,visible_players,health,x,y,z,ack_ms,cpu_before_draw_ms,draw_ms,uploaded_bytes,upload_ms,vertex_buffer_allocated,gpu_ms_previous,local_press_to_present_ms"
             )?;
             Ok(writer)
         })
@@ -1470,6 +1526,7 @@ fn main() -> Result<()> {
         locked: false,
         validation: args.validation,
         diagnostics: false,
+        hitboxes: args.hitboxes,
         next_tick: Instant::now(),
         last_present: None,
         duration_ms: 16.67,
@@ -1496,6 +1553,7 @@ fn main() -> Result<()> {
         cursor: None,
     };
     EventLoop::new()?.run_app(&mut app)?;
+    app.session.log_bot_stats();
     if let Some(metrics) = &mut app.metrics {
         metrics.flush()?;
     }
@@ -1524,6 +1582,26 @@ fn read_token(path: &Path) -> Result<PlayerToken> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_click_is_sampled_once() {
+        let mut input = Input::new(&Bindings::default()).unwrap();
+        let left = Binding::Mouse(MouseButton::Left);
+        input.press(left);
+        input.down.remove(&left);
+        assert!(input.sample().fire);
+        for _ in 0..4 {
+            assert!(!input.sample().fire);
+        }
+        input.press(left);
+        for _ in 0..5 {
+            assert!(input.sample().fire);
+        }
+        input.down.remove(&left);
+        assert!(!input.sample().fire);
+        input.press(left);
+        input.clear();
+        assert!(!input.sample().fire);
+    }
 
     #[test]
     fn aim_multiplies_screen_projection_and_preserves_base_fov() {

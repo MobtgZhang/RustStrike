@@ -12,7 +12,7 @@ use ruststrike_api::{
     net::{NetError, OnlineClient, PlayerToken, RejectReason, RejoinToken},
 };
 use ruststrike_core::{
-    GameEvent, Motion, Observation, PlayerId, PlayerInput, RoundPhase, TICK_HZ, Tick, VisiblePlayer,
+    GameEvent, Motion, Observation, PlayerId, PlayerInput, RoundPhase, Tick, VisiblePlayer,
 };
 use ruststrike_gameplay::{Arena, Difficulty, Game, OperationView, Skirmish, simulate_motion};
 
@@ -35,13 +35,6 @@ pub struct Update {
     pub events: Vec<GameEvent>,
 }
 
-pub struct VisiblePose {
-    pub player: VisiblePlayer,
-    pub stride: f32,
-    pub lift: f32,
-    pub lean: f32,
-}
-
 impl Update {
     fn empty() -> Self {
         Self {
@@ -54,8 +47,6 @@ impl Update {
 pub struct Session {
     source: Source,
     latest: Option<Observation>,
-    previous: Option<(Tick, Vec<VisiblePlayer>)>,
-    last_snapshot: Instant,
     motion: Option<Motion>,
 }
 
@@ -75,6 +66,7 @@ enum Source {
 }
 
 struct Online {
+    presented_tick: Option<Tick>,
     connection: Option<OnlineClient>,
     endpoint: SocketAddr,
     player_token: Option<PlayerToken>,
@@ -131,6 +123,7 @@ impl Session {
                     })?;
                 (
                     Source::Online(Box::new(Online {
+                        presented_tick: None,
                         connection: None,
                         endpoint,
                         player_token,
@@ -161,8 +154,6 @@ impl Session {
         Ok(Self {
             source,
             latest,
-            previous: None,
-            last_snapshot: Instant::now(),
             motion,
         })
     }
@@ -184,7 +175,11 @@ impl Session {
                 snapshot = game.observe(*local);
             }
             Source::Skirmish(game) => {
-                update.events = game.tick_with_interaction(input, interact);
+                update.events = game
+                    .tick_with_interaction(input, interact)
+                    .iter()
+                    .filter_map(|event| game.local_event(event))
+                    .collect();
                 snapshot = Some(game.observe());
             }
             Source::Online(online) => {
@@ -197,8 +192,8 @@ impl Session {
                             online.status = "LINKING";
                             online.error = None;
                             online.pending.clear();
+                            online.presented_tick = None;
                             self.latest = None;
-                            self.previous = None;
                             self.motion = None;
                         }
                         Ok(Err(error)) => {
@@ -264,6 +259,7 @@ impl Session {
                                 .local
                                 .motion;
                             online.pending.clear();
+                            online.presented_tick = None;
                             PlayerInput {
                                 yaw: motion.yaw,
                                 pitch: motion.pitch,
@@ -272,6 +268,9 @@ impl Session {
                         } else {
                             input
                         };
+                        if input.fire {
+                            input.view_tick = online.presented_tick;
+                        }
                         input.interact &= connection.session().capabilities.rules.relay_control;
                         match connection.send_input(input) {
                             Ok(sequence) => {
@@ -292,7 +291,7 @@ impl Session {
                         online.connection = None;
                         online.pending.clear();
                         online.status = "RECONNECTING";
-                        self.previous = None;
+
                         online.reconnect = Some(reconnect(
                             online.endpoint,
                             arena.fingerprint(),
@@ -316,6 +315,13 @@ impl Session {
                         .find(|state| !state.target)
                         .map(|state| state.id);
                 }
+                if let Some(id) = *local {
+                    update.events = update
+                        .events
+                        .iter()
+                        .filter_map(|e| data.event_for(id, e))
+                        .collect();
+                }
                 snapshot = local.and_then(|player| data.observe(player));
             }
         }
@@ -325,10 +331,7 @@ impl Session {
             if reset {
                 update.reset_aim = Some(next.local.motion);
             }
-            if let Some(previous) = self.latest.replace(next) {
-                self.previous = Some((previous.tick, previous.visible));
-            }
-            self.last_snapshot = now;
+            self.latest = Some(next);
             self.motion = self.latest.as_ref().map(|next| next.local.motion);
             if let (Source::Online(online), Some(next), Some(motion)) =
                 (&self.source, &self.latest, &mut self.motion)
@@ -349,6 +352,13 @@ impl Session {
         Ok(update)
     }
 
+    // While catching up, several network polls can precede one presentation.
+    pub fn mark_presented(&mut self) {
+        if let Source::Online(online) = &mut self.source {
+            online.presented_tick = self.latest.as_ref().map(|s| s.tick);
+        }
+    }
+
     pub fn is_replay(&self) -> bool {
         matches!(self.source, Source::Replay { .. })
     }
@@ -359,59 +369,13 @@ impl Session {
         self.motion
     }
 
-    pub fn visible(&self, now: Instant) -> Vec<VisiblePose> {
-        let Some(latest) = &self.latest else {
-            return Vec::new();
-        };
-        if let Source::Online(online) = &self.source {
-            if online.connection.is_none() {
-                return Vec::new();
-            }
+    pub fn visible(&self) -> &[VisiblePlayer] {
+        if matches!(&self.source,Source::Online(online) if online.connection.is_none()) {
+            return &[];
         }
-        let mut poses: Vec<_> = latest
-            .visible
-            .iter()
-            .map(|&player| VisiblePose {
-                player,
-                stride: 0.0,
-                lift: 0.0,
-                lean: 0.0,
-            })
-            .collect();
-        if let Some((previous_tick, previous)) = &self.previous {
-            let interval = latest.tick.saturating_sub(*previous_tick);
-            if interval > 0 && interval <= 15 {
-                let alpha = (now
-                    .saturating_duration_since(self.last_snapshot)
-                    .as_secs_f32()
-                    * TICK_HZ as f32
-                    / interval as f32)
-                    .clamp(0.0, 1.0);
-                let tick = (previous_tick % (TICK_HZ as Tick * 5)) as f32 + alpha * interval as f32;
-                let phase = tick * std::f32::consts::TAU * 2.0 / TICK_HZ as f32;
-                for pose in &mut poses {
-                    let player = &mut pose.player;
-                    if let Some(last) = previous.iter().find(|last| last.id == player.id) {
-                        let displacement = player.position - last.position;
-                        if displacement.length_squared() < 8.0 {
-                            let speed = displacement.with_y(0.0).length() * TICK_HZ as f32
-                                / interval as f32;
-                            let effort = (speed / 4.0).clamp(0.0, 1.0);
-                            let phase = phase + player.id as f32 * 0.81;
-                            pose.stride = phase.sin() * effort * 0.23;
-                            pose.lift = phase.cos() * effort * 0.105;
-                            pose.lean = effort * 0.12;
-                            player.position = last.position.lerp(player.position, alpha);
-                            let turn = (player.yaw - last.yaw + std::f32::consts::PI)
-                                .rem_euclid(std::f32::consts::TAU)
-                                - std::f32::consts::PI;
-                            player.yaw = last.yaw + turn * alpha;
-                        }
-                    }
-                }
-            }
-        }
-        poses
+        self.latest
+            .as_ref()
+            .map_or(&[], |state| state.visible.as_slice())
     }
 
     pub fn status(&self) -> &'static str {
@@ -422,6 +386,14 @@ impl Session {
             Source::Skirmish(_) => "SKIRMISH",
             Source::Replay { .. } => "REPLAY",
             Source::Online(online) => online.status,
+        }
+    }
+
+    pub fn log_bot_stats(&self) {
+        if let Source::Skirmish(game) = &self.source {
+            for (id, stats) in game.bot_stats() {
+                log::debug!("bot {id} {stats:?}");
+            }
         }
     }
 
@@ -436,15 +408,14 @@ impl Session {
         }
     }
 
-    pub fn restart_operation(&mut self, now: Instant) -> Result<Option<Motion>> {
+    pub fn restart_operation(&mut self, _now: Instant) -> Result<Option<Motion>> {
         if let Source::Skirmish(game) = &mut self.source
             && game.restart_operation()?
         {
             let state = game.observe();
             self.motion = Some(state.local.motion);
             self.latest = Some(state);
-            self.previous = None;
-            self.last_snapshot = now;
+
             return Ok(self.motion);
         }
         Ok(None)
@@ -514,7 +485,6 @@ impl Session {
         if let Source::Replay { data, .. } = &mut self.source {
             data.seek(data.tick().saturating_add_signed(delta).min(data.end()))?;
             self.latest = None;
-            self.previous = None;
         }
         Ok(())
     }
@@ -580,6 +550,28 @@ fn reconnect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_matches_the_current_furnace_snapshot() -> Result<()> {
+        let arena = Arena::furnace_quay();
+        let mut s = Session::new(
+            &arena,
+            SessionKind::Skirmish {
+                count: 2,
+                seed: 4,
+                operation: false,
+                difficulty: Difficulty::Standard,
+            },
+        )?;
+        let mut samples = 0;
+        for _ in 0..600 {
+            s.tick(&arena, PlayerInput::default(), false, Instant::now())?;
+            assert_eq!(s.visible(), s.observation().unwrap().visible);
+            samples += s.visible().len();
+        }
+        assert!(samples > 0);
+        Ok(())
+    }
 
     #[test]
     fn refused_connection_exposes_error_and_can_return_to_idle() -> Result<()> {

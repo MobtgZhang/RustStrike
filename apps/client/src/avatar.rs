@@ -1,14 +1,13 @@
 use std::{f32::consts::TAU, fs::File, io::Read, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use glam::{Quat, Vec3, vec3};
+use glam::{Vec3, vec3};
 use ruststrike_core::{CROUCH_HEIGHT, STAND_HEIGHT, Team, VisiblePlayer};
-use ruststrike_gameplay::Bounds;
+use ruststrike_gameplay::{BodyPose, Bounds};
 use serde::Deserialize;
 
 use crate::{
     scene::{corners, faceted, quad, shade},
-    session::VisiblePose,
     vulkan::Vertex,
 };
 
@@ -102,16 +101,14 @@ impl Operators {
     }
 }
 
-pub(super) fn draw(mesh: &mut Vec<Vertex>, operators: &Operators, pose: &VisiblePose, eye: Vec3) {
+pub(super) fn draw(mesh: &mut Vec<Vertex>, operators: &Operators, pose: &BodyPose, eye: Vec3) {
     let player = pose.player;
-    let stride = pose.stride;
+
     let palette = operators.palette(player);
     let mut rig = Rig {
         mesh,
-        origin: player.position,
-        rotation: Quat::from_rotation_y(-player.yaw),
-        crouching: player.crouching,
-        lean: pose.lean,
+        pose: *pose,
+        weapon: false,
     };
     rig.ellipsoid(
         vec3(0.0, 0.92, 0.026),
@@ -181,9 +178,7 @@ pub(super) fn draw(mesh: &mut Vec<Vertex>, operators: &Operators, pose: &Visible
             palette.plate,
         );
 
-        let shoulder = vec3(side * 0.242, 1.34, -0.004);
-        let elbow = vec3(side * 0.257, 1.126, -0.153 - side * stride * 0.20);
-        let wrist = vec3(side * 0.095 + 0.06, 1.214, -0.345 - side * 0.07);
+        let [shoulder, elbow, wrist] = pose.arm(side);
         rig.segment(shoulder, elbow, 0.076, 0.057, palette.cloth);
         rig.ellipsoid(shoulder, vec3(0.093, 0.094, 0.084), palette.plate);
         rig.ellipsoid(
@@ -199,17 +194,7 @@ pub(super) fn draw(mesh: &mut Vec<Vertex>, operators: &Operators, pose: &Visible
             STRAP,
         );
 
-        let hip = vec3(side * 0.114, 0.906, 0.012);
-        let knee = vec3(
-            side * 0.124,
-            0.466,
-            side * stride * 0.45 - if player.crouching { 0.20 } else { 0.032 },
-        );
-        let ankle = vec3(
-            side * 0.131,
-            0.103 + (side * pose.lift).max(0.0),
-            side * stride,
-        );
+        let [hip, knee, ankle] = pose.leg(side);
         rig.segment(hip, knee, 0.104, 0.073, palette.cloth);
         rig.piece(
             hip.lerp(knee, 0.42) + Vec3::X * side * 0.054,
@@ -327,14 +312,46 @@ pub(super) fn draw(mesh: &mut Vec<Vertex>, operators: &Operators, pose: &Visible
     }
 
     if !player.target {
-        rig.piece(vec3(0.136, 1.258, -0.36), vec3(0.080, 0.064, 0.44), BOOT);
-        rig.piece(vec3(0.136, 1.26, -0.593), vec3(0.056, 0.045, 0.106), METAL);
-        rig.piece(vec3(0.136, 1.214, -0.40), vec3(0.069, 0.092, 0.082), STRAP);
+        rig.weapon = true;
+        let length = if player.weapon == ruststrike_core::Weapon::Pulse {
+            0.44
+        } else {
+            0.24
+        };
         rig.piece(
-            vec3(0.136, 1.289, -0.399),
+            vec3(0.136, 1.258, -0.14 - length * 0.5),
+            vec3(0.080, 0.064, length),
+            BOOT,
+        );
+        rig.piece(
+            vec3(0.136, 1.26, -0.193 - length),
+            vec3(0.056, 0.045, 0.106),
+            METAL,
+        );
+        let drop = (player.reload * std::f32::consts::PI).sin() * 0.145;
+        rig.piece(
+            vec3(0.136, 1.214 - drop, -0.31),
+            vec3(0.069, 0.092, 0.082),
+            STRAP,
+        );
+        rig.piece(
+            vec3(0.136, 1.297, -0.30),
             vec3(0.048, 0.014, 0.11),
             palette.signal,
         );
+        if player.kick > 0.38 {
+            let tip = rig.transform(vec3(0.136, 1.26, -0.32 - length));
+            let up = Vec3::Y * 0.105;
+            let side = Vec3::Y.cross(eye - tip).normalize_or_zero() * 0.095;
+            for (scale, color) in [(1., [1., 0.38, 0.035, 1.]), (0.54, [1., 0.98, 0.67, 1.])] {
+                crate::scene::surface_quad(
+                    mesh,
+                    [up, side, -up, -side].map(|v| tip + v * scale),
+                    color,
+                    7,
+                );
+            }
+        }
     } else {
         let height = if player.crouching {
             CROUCH_HEIGHT
@@ -354,25 +371,17 @@ pub(super) fn draw(mesh: &mut Vec<Vertex>, operators: &Operators, pose: &Visible
 
 struct Rig<'mesh> {
     mesh: &'mesh mut Vec<Vertex>,
-    origin: Vec3,
-    rotation: Quat,
-    crouching: bool,
-    lean: f32,
+    pose: BodyPose,
+    weapon: bool,
 }
 
 impl Rig<'_> {
-    fn transform(&self, mut point: Vec3) -> Vec3 {
-        point.z -= self.lean * (point.y - 0.87).max(0.0);
-        if self.crouching {
-            let waist = 0.86;
-            point.y = if point.y < waist {
-                point.y * 0.31 / waist
-            } else {
-                0.31 + (point.y - waist) * (CROUCH_HEIGHT - 0.31) / (STAND_HEIGHT - waist)
-            };
-            point.z -= 0.09 * (point.y / CROUCH_HEIGHT);
-        }
-        self.origin + self.rotation * point
+    fn transform(&self, point: Vec3) -> Vec3 {
+        self.pose.transform(if self.weapon {
+            self.pose.weapon_point(point)
+        } else {
+            point
+        })
     }
 
     fn piece(&mut self, center: Vec3, size: Vec3, color: [f32; 3]) {
@@ -447,12 +456,17 @@ impl Rig<'_> {
                 rim(1, index + 1),
                 rim(1, index),
             ];
-            let outward = ((points[0] + points[1] + points[2] + points[3]) * 0.25
-                - (centers[0] + centers[1]) * 0.5)
-                .normalize_or_zero();
-            let light = 0.68 + 0.32 * outward.dot(vec3(-0.30, 0.78, -0.54));
             let points = points.map(|point| self.transform(point));
-            quad(self.mesh, points, shade(color, light));
+            crate::scene::surface_quad(
+                self.mesh,
+                points,
+                shade(color, 1.),
+                if color == METAL || color == BOOT {
+                    11
+                } else {
+                    0
+                },
+            );
         }
     }
 }
@@ -462,6 +476,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn front_mesh_and_damage_zones_agree_on_shoulder_and_head_rays() {
+        let arena = ruststrike_gameplay::Arena::bundled();
+        let mut game = ruststrike_gameplay::Game::new(arena.clone());
+        let observer = game.join().unwrap();
+        game.join_target().unwrap();
+        let mut player = game.observe(observer).unwrap().visible[0];
+        player.target = false;
+        player.position = Vec3::ZERO;
+        player.yaw = 0.;
+        let pose = BodyPose::new(&arena, player);
+        let mut mesh = Vec::new();
+        draw(
+            &mut mesh,
+            &Operators::load(None).unwrap(),
+            &pose,
+            -Vec3::Z * 7.,
+        );
+        for (x, y, expected) in [
+            (0.325, 1.34, Some(false)),
+            (0.25, 1.64, None),
+            (0., 1.64, Some(true)),
+        ] {
+            // A +Z ray intersects a triangle if its XY projection contains (x,y).
+            let xy = glam::vec2(x, y);
+            let covered = mesh.chunks_exact(3).any(|tri| {
+                let [a, b, c] = [0, 1, 2].map(|i| Vec3::from_array(tri[i].position).truncate());
+                let area = (b - a).perp_dot(c - a);
+                area.abs() > 1e-9
+                    && [(a, b), (b, c), (c, a)]
+                        .iter()
+                        .all(|&(p, q)| (q - p).perp_dot(xy - p) * area >= 0.)
+            });
+            assert_eq!(covered, expected.is_some(), "{x},{y}");
+            assert_eq!(
+                pose.hit(vec3(x, y, -7.), Vec3::Z, 10.)
+                    .map(|(_, critical)| critical),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn authored_variants_draw_different_meshes_and_reject_invalid_colors() {
         let operators = Operators::load(None).unwrap();
         let mesh = |id| {
@@ -469,19 +525,25 @@ mod tests {
             draw(
                 &mut vertices,
                 &operators,
-                &VisiblePose {
-                    player: VisiblePlayer {
+                &BodyPose::new(
+                    &ruststrike_gameplay::Arena::bundled(),
+                    VisiblePlayer {
                         id,
                         team: Team::Amber,
                         position: Vec3::ZERO,
                         yaw: 0.0,
                         crouching: false,
                         target: false,
+                        pitch: 0.,
+                        velocity: Vec3::X,
+                        grounded: true,
+                        phase: 0.,
+                        weapon: Default::default(),
+                        reload: 0.,
+                        kick: 0.,
+                        flinch: 0.,
                     },
-                    stride: 0.1,
-                    lift: 0.04,
-                    lean: 0.07,
-                },
+                ),
                 Vec3::Z,
             );
             assert!(

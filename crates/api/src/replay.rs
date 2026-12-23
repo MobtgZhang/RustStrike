@@ -331,6 +331,9 @@ impl Replay {
         self.game.observe(player)
     }
 
+    pub fn event_for(&self, id: PlayerId, event: &GameEvent) -> Option<GameEvent> {
+        self.game.event_for(id, event)
+    }
     /// Starts an independent offline branch at the current playback position.
     /// Recorded inputs and events are not carried into the branch.
     #[must_use]

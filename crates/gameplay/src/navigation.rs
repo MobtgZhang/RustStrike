@@ -192,7 +192,17 @@ impl Navigation {
         reached
     }
 
+    #[cfg(test)]
     pub(super) fn path(&self, arena: &Arena, position: Vec3, destination: usize) -> VecDeque<Vec3> {
+        self.path_around(arena, position, destination, None)
+    }
+    pub(super) fn path_around(
+        &self,
+        arena: &Arena,
+        position: Vec3,
+        destination: usize,
+        avoid: Option<Vec3>,
+    ) -> VecDeque<Vec3> {
         let Some(start) = self.nearest(arena, position) else {
             return VecDeque::new();
         };
@@ -215,7 +225,10 @@ impl Navigation {
             }
             for &next in &self.nodes[index].edges {
                 let next_point = self.point(next);
-                let cost = costs[index] + point.distance(next_point);
+                let penalty = avoid.map_or(0., |blocked| {
+                    (self.step * 1.35 - blocked.distance(next_point)).max(0.) * 6.
+                });
+                let cost = costs[index] + point.distance(next_point) + penalty;
                 if cost < costs[next] {
                     costs[next] = cost;
                     parents[next] = Some(index);

@@ -35,7 +35,7 @@ impl Viewmodel {
         let shot_age = self.fired_at.map_or(1.0, |fired| {
             now.saturating_duration_since(fired).as_secs_f32()
         });
-        let kick = (1.0 - shot_age / 0.14).max(0.0);
+        let kick = (1.0 - shot_age / ruststrike_gameplay::recoil_seconds(weapon)).max(0.0);
         let (reload, magazine_drop) = player.loadout.reload_at.map_or((0.0, 0.0), |finish| {
             let duration = weapon.reload_ticks();
             let remaining = finish.saturating_sub(state.tick).min(duration);
@@ -151,6 +151,11 @@ impl Viewmodel {
                 -0.466
             }
         };
+        for vertex in &mut self.mesh {
+            if vertex.color[0] < 0.28 {
+                vertex.surface = 11;
+            }
+        }
         if shot_age < 0.045 {
             let center = vec3(0.0, 0.0, muzzle - 0.046);
             for (wide, tall, color) in [
@@ -164,10 +169,11 @@ impl Viewmodel {
                     vec3(wide, 0.0, depth),
                     vec3(0.0, -tall * 0.64, depth),
                 ];
-                quad(
+                crate::scene::surface_quad(
                     &mut self.mesh,
                     spread.map(|point| transform(center + point)),
                     color,
+                    7,
                 );
             }
         }

@@ -5,7 +5,7 @@ use ruststrike_core::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{Arena, Bounds, Spawn, simulate_motion};
+use crate::{Arena, BodyPose, Bounds, Spawn, simulate_motion};
 
 pub const DEFAULT_SEED: u64 = 0x3987_4e6d_2370_0001;
 const VIEW_DISTANCE: f32 = 90.0;
@@ -125,6 +125,8 @@ struct Player {
     arsenal: [Loadout; 2],
     next_shot: Tick,
     recoil: f32,
+    phase: f32,
+    hurt_at: Option<Tick>,
     target: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     requisition: Option<Requisition>,
@@ -176,6 +178,8 @@ impl Player {
         self.arsenal = [loadout(Weapon::Pulse), loadout(Weapon::Arc)];
         self.next_shot = 0;
         self.recoil = 0.0;
+        self.phase = 0.;
+        self.hurt_at = None;
         if let Some(account) = &mut self.requisition {
             account.kit = None;
             account.barrier = 0;
@@ -191,6 +195,30 @@ impl Player {
             health: self.health,
             loadout: self.arsenal[slot(self.active)],
             target: self.target,
+        }
+    }
+
+    fn visible(&self, tick: Tick) -> VisiblePlayer {
+        let loadout = self.arsenal[slot(self.active)];
+        VisiblePlayer {
+            id: self.id,
+            team: self.team,
+            position: self.motion.position,
+            yaw: self.motion.yaw,
+            pitch: self.motion.pitch,
+            velocity: self.motion.velocity,
+            grounded: self.motion.grounded,
+            crouching: self.motion.crouching,
+            target: self.target,
+            phase: self.phase,
+            weapon: self.active,
+            reload: loadout.reload_at.map_or(0., |at| {
+                1. - at.saturating_sub(tick) as f32 / self.active.reload_ticks() as f32
+            }),
+            kick: (self.recoil / spec(self.active).kick).min(1.),
+            flinch: self
+                .hurt_at
+                .map_or(0., |at| (1. - tick.saturating_sub(at) as f32 / 9.).max(0.)),
         }
     }
 
@@ -210,6 +238,7 @@ struct State {
     tick: Tick,
     round: RoundState,
     rng: u64,
+    history: std::collections::VecDeque<(Tick, Vec<VisiblePlayer>)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     relay: Option<RelayObjective>,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -246,6 +275,7 @@ impl Game {
                     winner: None,
                 },
                 rng: seed,
+                history: Default::default(),
                 relay: (rules.relay_control || rules.cooperative)
                     .then(|| relay_state(0, rules.cooperative)),
                 relay_detached: Default::default(),
@@ -340,6 +370,8 @@ impl Game {
             arsenal: [loadout(Weapon::Pulse), loadout(Weapon::Arc)],
             next_shot: 0,
             recoil: 0.0,
+            phase: 0.,
+            hurt_at: None,
             target,
             requisition: (self.rules.requisition && !target).then_some(Requisition {
                 credits: INITIAL_CREDITS,
@@ -394,14 +426,7 @@ impl Game {
                     && local.alive()
                     && self.can_see(eye, forward, player)
             })
-            .map(|player| VisiblePlayer {
-                id: player.id,
-                team: player.team,
-                position: player.motion.position,
-                yaw: player.motion.yaw,
-                crouching: player.motion.crouching,
-                target: player.target,
-            })
+            .map(|player| player.visible(self.state.tick))
             .collect();
         Some(Observation {
             tick: self.state.tick,
@@ -424,24 +449,52 @@ impl Game {
     }
 
     fn can_see(&self, eye: Vec3, forward: Vec3, player: &Player) -> bool {
-        let body = player.bounds();
-        let center = (body.min + body.max) * 0.5;
-        [
-            center,
-            player.motion.eye(),
-            center + Vec3::X * 0.24,
-            center - Vec3::X * 0.24,
-            center + Vec3::Z * 0.24,
-            center - Vec3::Z * 0.24,
-        ]
-        .into_iter()
-        .any(|point| {
-            let difference = point - eye;
-            let distance = difference.length();
-            distance < 1e-4
-                || (difference.dot(forward) > 0.0
-                    && distance <= VIEW_DISTANCE
-                    && self.arena.cast(eye, difference / distance, distance) >= distance - 1e-4)
+        BodyPose::new(&self.arena, player.visible(self.state.tick))
+            .samples()
+            .into_iter()
+            .any(|point| {
+                let difference = point - eye;
+                let distance = difference.length();
+                distance < 1e-4
+                    || (difference.dot(forward) > 0.0
+                        && distance <= VIEW_DISTANCE
+                        && self.arena.cast(eye, difference / distance, distance) >= distance - 1e-4)
+            })
+    }
+
+    pub(crate) fn pose(&self, id: PlayerId) -> BodyPose {
+        BodyPose::new(
+            &self.arena,
+            self.state.players[&id].visible(self.state.tick),
+        )
+    }
+
+    pub fn event_for(&self, id: PlayerId, event: &GameEvent) -> Option<GameEvent> {
+        if event.visible_to(id) {
+            return Some(event.clone());
+        }
+        let EventKind::Shot { origin, .. } = event.kind else {
+            return None;
+        };
+        let listener = self.state.players.get(&id)?;
+        if listener.health == 0 && listener.hurt_at != Some(event.tick) {
+            return None;
+        }
+        let eye = listener.motion.eye();
+        let delta = origin - eye;
+        let distance = delta.length();
+        let muffled = self.arena.cast(eye, delta.normalize_or_zero(), distance) < distance - 0.01;
+        if distance > if muffled { 32. } else { 58. } {
+            return None;
+        }
+        let gain = if muffled { 0.31 } else { 0.76 };
+        Some(GameEvent {
+            tick: event.tick,
+            kind: EventKind::Gunshot {
+                sector: (delta.x.atan2(-delta.z) * 8. / std::f32::consts::PI).round() as i8,
+                elevation: (delta.y / distance.max(1.) * 4.).round().clamp(-1., 1.) as i8,
+                volume: (gain * 100. / (1. + distance / 12.)).round() as u8,
+            },
         })
     }
 
@@ -504,9 +557,13 @@ impl Game {
     ) -> Vec<GameEvent> {
         self.state.tick += 1;
         let now = self.state.tick;
+        let was_live = self.state.round.phase == RoundPhase::Live;
         let mut events = Vec::new();
         if match_rounds {
             self.advance_round(&mut events);
+        }
+        if self.state.round.phase != RoundPhase::Live {
+            self.state.history.clear();
         }
         if self.rules.requisition && self.state.round.phase == RoundPhase::Warmup {
             for (id, input) in inputs {
@@ -522,7 +579,21 @@ impl Game {
             RoundPhase::Waiting | RoundPhase::Live
         ) {
             let combat = self.state.round.phase == RoundPhase::Live;
-            let mut shots = Vec::new();
+            let mut hits = Vec::new();
+            // Freeze both the muzzle and the target poses before anyone moves.
+            let current: Vec<_> = self
+                .state
+                .players
+                .values()
+                .filter(|p| p.health > 0)
+                .map(|p| p.visible(now - 1))
+                .collect();
+            if combat && match_rounds && was_live {
+                self.state.history.push_back((now - 1, current.clone()));
+                if self.state.history.len() > 8 {
+                    self.state.history.pop_front();
+                }
+            }
             let mut occupants: BTreeMap<_, _> = self
                 .state
                 .players
@@ -545,6 +616,53 @@ impl Game {
                         ..PlayerInput::default()
                     });
                 let previous = player.motion;
+                if combat {
+                    let mut rng = self.state.rng;
+                    if let Some(direction) =
+                        update_weapon(player, input, now, &mut rng, &mut events)
+                    {
+                        let rewind = input.view_tick.and_then(|tick| {
+                            self.state
+                                .history
+                                .iter()
+                                .find(|(t, _)| *t == tick && tick < now - 1)
+                        });
+                        let origin = previous.eye();
+                        let trace =
+                            trace_shot(&self.arena, player, direction, &current, rewind, now - 1);
+                        // Do not consume ammunition, cooldown or random state on a held bot shot.
+                        if match_rounds
+                            || player.team != Team::Amber
+                            || trace.surface != Impact::Friendly
+                        {
+                            self.state.rng = rng;
+                            let config = spec(player.active);
+                            player.arsenal[slot(player.active)].magazine -= 1;
+                            player.next_shot = now + config.cooldown;
+                            player.recoil = (player.recoil + config.kick).min(0.09);
+                            events.push(GameEvent {
+                                tick: now,
+                                kind: EventKind::Shot {
+                                    player: player.id,
+                                    impact: origin + direction * trace.distance,
+                                    origin,
+                                    aim: look(input.yaw, input.pitch),
+                                    direction,
+                                    surface: trace.surface,
+                                    sample_tick: trace.sample_tick,
+                                },
+                            });
+                            if let Some((victim, critical)) =
+                                trace.enemy.filter(|(id, _)| protected != Some(*id))
+                            {
+                                let bearing = ((-direction.x).atan2(direction.z) * 8.
+                                    / std::f32::consts::PI)
+                                    .round() as i8;
+                                hits.push((player.id, victim, config.damage, critical, bearing));
+                            }
+                        }
+                    }
+                }
                 simulate_motion(&self.arena, &mut player.motion, input);
                 let bounds = player.bounds();
                 if occupants.iter().any(|(id, bounds_other)| {
@@ -557,56 +675,15 @@ impl Game {
                     player.motion.grounded = previous.grounded;
                 }
                 occupants.insert(player.id, player.bounds());
-                if combat {
-                    if let Some(direction) =
-                        update_weapon(player, input, now, &mut self.state.rng, &mut events)
-                    {
-                        shots.push((
-                            player.id,
-                            player.team,
-                            player.motion.eye(),
-                            direction,
-                            spec(player.active).damage,
-                        ));
-                    }
+                if player.motion.grounded {
+                    let distance = (player.motion.position - previous.position)
+                        .with_y(0.)
+                        .length();
+                    player.phase = (player.phase + distance * std::f32::consts::TAU / 2.25)
+                        % std::f32::consts::TAU;
                 }
             }
-            let mut hits = Vec::new();
-            for (shooter, team, origin, direction, damage) in shots {
-                let mut distance = self.arena.cast(origin, direction, 120.0);
-                let mut hit = None;
-                for target in self
-                    .state
-                    .players
-                    .values()
-                    .filter(|target| target.id != shooter && target.health > 0)
-                {
-                    if let Some(at) = target.bounds().ray(origin, direction, distance) {
-                        if at < distance {
-                            distance = at;
-                            let elevation = origin.y + direction.y * at - target.motion.position.y;
-                            hit = Some((
-                                target.id,
-                                target.team,
-                                elevation >= target.motion.height() - 0.27,
-                            ));
-                        }
-                    }
-                }
-                events.push(GameEvent {
-                    tick: now,
-                    kind: EventKind::Shot {
-                        player: shooter,
-                        impact: origin + direction * distance,
-                    },
-                });
-                if let Some((victim, victim_team, critical)) = hit {
-                    if team != victim_team && protected != Some(victim) {
-                        hits.push((shooter, victim, damage, critical));
-                    }
-                }
-            }
-            for (attacker, victim, damage, critical) in hits {
+            for (attacker, victim, damage, critical, bearing) in hits {
                 if let Some(player) = self
                     .state
                     .players
@@ -625,6 +702,7 @@ impl Game {
                     }
                     let amount = player.health.min(damage);
                     player.health -= amount;
+                    player.hurt_at = Some(now);
                     events.push(GameEvent {
                         tick: now,
                         kind: EventKind::Damage {
@@ -632,6 +710,7 @@ impl Game {
                             victim,
                             amount,
                             critical,
+                            bearing,
                         },
                     });
                     if player.health == 0 {
@@ -906,6 +985,80 @@ fn spawn(arena: &Arena, team: Team, index: usize, target: bool) -> Spawn {
     spawn
 }
 
+struct ShotTrace {
+    distance: f32,
+    surface: Impact,
+    enemy: Option<(PlayerId, bool)>,
+    sample_tick: Tick,
+}
+
+fn trace_shot(
+    arena: &Arena,
+    player: &Player,
+    direction: Vec3,
+    current: &[VisiblePlayer],
+    rewind: Option<&(Tick, Vec<VisiblePlayer>)>,
+    current_tick: Tick,
+) -> ShotTrace {
+    let origin = player.motion.eye();
+    let mut distance = arena.cast(origin, direction, 120.);
+    let mut hit = None;
+    for target in current.iter().filter(|p| p.id != player.id) {
+        let pose = BodyPose::new(arena, *target);
+        // A live ally can always intercept. No historical hits on enemies now fully behind cover.
+        let old = rewind.and_then(|(tick, poses)| {
+            if target.team == player.team
+                || !pose.samples().iter().any(|&p| {
+                    let delta = p - origin;
+                    arena.cast(origin, delta.normalize_or_zero(), delta.length())
+                        >= delta.length() - 0.001
+                })
+            {
+                return None;
+            }
+            poses
+                .iter()
+                .find(|p| p.id == target.id)
+                .map(|&p| (*tick, BodyPose::new(arena, p)))
+        });
+        let (tick, body) = old.unwrap_or((current_tick, pose));
+        if let Some((at, critical)) = body.hit(origin, direction, distance) {
+            distance = at;
+            hit = Some((target.id, target.team, critical, tick));
+        }
+    }
+    let (surface, enemy, sample_tick) = match hit {
+        Some((_, team, _, tick)) if team == player.team => (Impact::Friendly, None, tick),
+        Some((id, _, critical, tick)) => (Impact::Body, Some((id, critical)), tick),
+        None => (
+            if distance >= 120. {
+                Impact::Miss
+            } else {
+                arena.impact(origin, direction, distance)
+            },
+            None,
+            rewind.map_or(current_tick, |(tick, _)| *tick),
+        ),
+    };
+    ShotTrace {
+        distance,
+        surface,
+        enemy,
+        sample_tick,
+    }
+}
+
+const RECOIL_DECAY: f32 = 0.0012;
+
+pub fn recoil_seconds(weapon: Weapon) -> f32 {
+    spec(weapon).kick / (RECOIL_DECAY * TICK_HZ as f32)
+}
+
+pub fn weapon_spread(weapon: Weapon, motion: Motion) -> f32 {
+    let speed = Vec2::new(motion.velocity.x, motion.velocity.z).length();
+    spec(weapon).spread * (1.0 + speed * 0.25 + if motion.grounded { 0.0 } else { 2.0 })
+}
+
 fn update_weapon(
     player: &mut Player,
     input: PlayerInput,
@@ -932,7 +1085,7 @@ fn update_weapon(
         weapon.reserve -= refill;
         weapon.reload_at = None;
     }
-    player.recoil = (player.recoil - 0.0012).max(0.0);
+    player.recoil = (player.recoil - RECOIL_DECAY).max(0.0);
     if weapon.reload_at.is_some() {
         return None;
     }
@@ -950,17 +1103,12 @@ fn update_weapon(
     if !input.fire || tick < player.next_shot || weapon.magazine == 0 {
         return None;
     }
-    weapon.magazine -= 1;
-    player.next_shot = tick + config.cooldown;
-    let speed = Vec2::new(player.motion.velocity.x, player.motion.velocity.z).length();
-    let spread =
-        config.spread * (1.0 + speed * 0.25 + if player.motion.grounded { 0.0 } else { 2.0 });
+    let spread = weapon_spread(player.active, player.motion);
     let direction = look(
-        player.motion.yaw + spread * rand_signed(rng),
-        (player.motion.pitch + player.recoil + spread * rand_signed(rng))
+        input.yaw + spread * rand_signed(rng),
+        (input.pitch + player.recoil + spread * rand_signed(rng))
             .clamp(-PlayerInput::MAX_PITCH, PlayerInput::MAX_PITCH),
     );
-    player.recoil = (player.recoil + config.kick).min(0.09);
     Some(direction)
 }
 
@@ -1160,6 +1308,179 @@ mod tests {
         assert_eq!(game.round().phase, RoundPhase::Finished);
         assert_eq!(game.round().scores, [2, 0]);
         Ok(())
+    }
+
+    #[test]
+    fn pose_matches_shoulder_and_rejects_empty_head_corners() {
+        let mut game = Game::new(crate::test_lane(0.));
+        game.join().unwrap();
+        let id = game.join().unwrap();
+        let pose = game.pose(id);
+        let hit = |x, y| {
+            pose.hit(pose.player.position + Vec3::new(x, y, -7.), Vec3::Z, 10.)
+                .map(|(_, critical)| critical)
+        };
+        assert_eq!(hit(0.325, 1.34), Some(false));
+        assert_eq!(hit(0.25, 1.64), None);
+        assert_eq!(hit(0., 1.64), Some(true));
+        for yaw in [0., std::f32::consts::FRAC_PI_2, std::f32::consts::PI] {
+            let mut moving = pose.player;
+            moving.yaw = yaw;
+            moving.crouching = true;
+            moving.grounded = true;
+            moving.velocity = Vec3::X * 6.;
+            moving.phase = 1.1;
+            let crouched = BodyPose::new(game.arena(), moving);
+            let head = crouched.samples()[1];
+            assert_eq!(
+                crouched
+                    .hit(head - Vec3::Z * 5., Vec3::Z, 8.)
+                    .map(|(_, c)| c),
+                Some(true)
+            );
+            assert!(
+                crouched
+                    .hit(head.with_y(1.64) - Vec3::Z * 5., Vec3::Z, 8.)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_rewind_respects_cover_and_live_round() {
+        let mut game = Game::with_rules(
+            crate::test_lane(0.),
+            MatchRules {
+                warmup_ticks: 1,
+                ..Default::default()
+            },
+            4,
+        )
+        .unwrap();
+        let target = game.join().unwrap();
+        let shooter = game.join().unwrap();
+        for _ in 0..3 {
+            game.tick(&BTreeMap::new());
+        }
+        assert_eq!(game.state.history.front().unwrap().0, 2);
+        game.state
+            .players
+            .get_mut(&target)
+            .unwrap()
+            .motion
+            .position
+            .x = 2.;
+        for _ in 0..6 {
+            game.tick(&BTreeMap::new());
+        }
+        let fire = |game: &mut Game, tick| {
+            game.tick(&BTreeMap::from([(
+                shooter,
+                PlayerInput {
+                    fire: true,
+                    view_tick: Some(tick),
+                    ..Default::default()
+                },
+            )]))
+            .into_iter()
+            .any(|e| matches!(e.kind,EventKind::Damage{victim,..} if victim==target))
+        };
+        assert!(fire(&mut game.clone(), 2));
+        assert!(!fire(&mut game.clone(), 1));
+        assert!(!fire(&mut game.clone(), 11));
+        game.arena = crate::test_lane(2.);
+        game.state
+            .players
+            .get_mut(&target)
+            .unwrap()
+            .motion
+            .position
+            .x = 0.;
+        let mut old = game.pose(target).player;
+        old.position.x = 6.;
+        let player = &game.state.players[&shooter];
+        let ray = (old.position + Vec3::Y * 1.2 - player.motion.eye()).normalize();
+        let current = [game.pose(target).player];
+        let trace = trace_shot(
+            game.arena(),
+            player,
+            ray,
+            &current,
+            Some(&(5, vec![old])),
+            9,
+        );
+        assert!(trace.enemy.is_none());
+    }
+
+    #[test]
+    fn moving_targets_and_spread_use_the_pre_move_sample() {
+        let mut game = Game::new(crate::test_lane(0.));
+        let target = game.join().unwrap();
+        let shooter = game.join().unwrap();
+        game.start_skirmish();
+        let motion = &mut game.state.players.get_mut(&target).unwrap().motion;
+        motion.position.z = -22.;
+        motion.velocity.x = 6.8;
+        motion.grounded = true;
+        let eye = game.state.players[&shooter].motion.eye();
+        let input = PlayerInput {
+            pitch: ((1.24 - eye.y) / 30.).atan(),
+            fire: true,
+            strafe: 1.,
+            ..Default::default()
+        };
+        let moving = PlayerInput {
+            strafe: 1.,
+            ..Default::default()
+        };
+        for seed in 1..=1000 {
+            let mut trial = game.clone();
+            trial.state.rng = seed;
+            let events = trial.tick(&BTreeMap::from([(shooter, input), (target, moving)]));
+            assert!(events.iter().any(|e| matches!(e.kind,EventKind::Shot{surface:Impact::Body,origin,sample_tick:0,..} if origin==eye)), "seed={seed}");
+            assert!(trial.state.players[&target].motion.position.x > 0.10);
+        }
+    }
+
+    #[test]
+    fn sound_is_anonymous_attenuated_and_range_limited() {
+        let mut game = Game::new(crate::test_lane(0.));
+        let listener = game.join().unwrap();
+        let shooter = game.join().unwrap();
+        game.start_skirmish();
+        let shot = game
+            .tick(&BTreeMap::from([(
+                shooter,
+                PlayerInput {
+                    fire: true,
+                    ..Default::default()
+                },
+            )]))
+            .remove(0);
+        assert_eq!(game.event_for(shooter, &shot), Some(shot.clone()));
+        let sound = |g: &Game| match g.event_for(listener, &shot).unwrap().kind {
+            EventKind::Gunshot {
+                sector,
+                elevation,
+                volume,
+            } => {
+                assert_eq!(sector.abs(), 8);
+                assert_eq!(elevation, 0);
+                volume
+            }
+            _ => panic!("exposed private shot"),
+        };
+        let loud = sound(&game);
+        game.arena = crate::test_lane(2.);
+        assert!(sound(&game) < loud);
+        game.state
+            .players
+            .get_mut(&listener)
+            .unwrap()
+            .motion
+            .position
+            .z = -30.;
+        assert!(game.event_for(listener, &shot).is_none());
     }
 
     #[test]

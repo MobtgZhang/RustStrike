@@ -67,12 +67,34 @@ struct Bot {
     route: VecDeque<Vec3>,
     last_seen: Option<(Vec3, Tick)>,
     last_progress: Option<Vec3>,
+    detour: Option<(Vec3, Tick)>,
+    avoid: Option<(Vec3, Tick)>,
+    stats: BotStats,
     patrol: Option<Patrol>,
     objective: Option<Vec3>,
     difficulty: Difficulty,
 }
 
+#[derive(Default, Debug, Clone, Copy)]
+pub struct BotStats {
+    pub travelling: u64,
+    pub guarding: u64,
+    pub yielding: u64,
+    pub reacting: u64,
+    pub firing: u64,
+    pub obstructed: u64,
+    pub reloading: u64,
+    pub shots: u64,
+    pub hits: u64,
+    pub stalled: u64,
+    pub longest_stall: u64,
+}
+
 struct Engagement {
+    seen: Tick,
+    step_until: Tick,
+    side: Vec3,
+    error: f32,
     next_shot: Tick,
     remaining: u8,
 }
@@ -191,6 +213,9 @@ impl Skirmish {
                 route: VecDeque::new(),
                 last_seen: None,
                 last_progress: None,
+                detour: None,
+                avoid: None,
+                stats: BotStats::default(),
                 objective: None,
                 difficulty: Difficulty::default(),
             };
@@ -210,6 +235,10 @@ impl Skirmish {
             seed,
             difficulty: Difficulty::default(),
         })
+    }
+
+    pub fn bot_stats(&self) -> impl Iterator<Item = (PlayerId, BotStats)> + '_ {
+        self.bots.iter().map(|bot| (bot.id, bot.stats))
     }
 
     pub fn with_difficulty(mut self, difficulty: Difficulty) -> Self {
@@ -233,6 +262,10 @@ impl Skirmish {
         *self = Self::with_operation(self.game.arena().clone(), self.bots.len(), self.seed)?
             .with_difficulty(self.difficulty);
         Ok(true)
+    }
+
+    pub fn local_event(&self, event: &GameEvent) -> Option<GameEvent> {
+        self.game.event_for(self.local, event)
     }
 
     pub fn observe(&self) -> Observation {
@@ -283,7 +316,15 @@ impl Skirmish {
             .operation
             .as_ref()
             .and_then(|state| arena.operation().map(|briefing| state.view(briefing, now)));
-        for (index, bot) in self.bots.iter_mut().enumerate() {
+        let actors: Vec<_> = self
+            .game
+            .players()
+            .filter(|p| p.alive())
+            .map(|p| self.game.pose(p.id))
+            .collect();
+        let target = self.game.pose(local.id);
+        let mut assigned = 0;
+        for bot in &mut self.bots {
             if bot.respawn.is_some() || now < bot.deploy_at {
                 continue;
             }
@@ -292,6 +333,8 @@ impl Skirmish {
                 .players()
                 .find(|player| player.id == bot.id)
                 .expect("bot player");
+            let index = assigned;
+            assigned += 1;
             let objective = operation
                 .filter(|_| now >= 8 * Tick::from(TICK_HZ) && index < 2)
                 .and_then(|view| {
@@ -311,9 +354,13 @@ impl Skirmish {
             }
             let mut input = bot.input(
                 &self.nav,
-                self.game.arena(),
+                &Situation {
+                    arena: self.game.arena(),
+                    actors: &actors,
+                    target,
+                    alive: local.alive(),
+                },
                 actor,
-                local,
                 now,
                 &mut self.rng,
             );
@@ -324,8 +371,43 @@ impl Skirmish {
             inputs.insert(bot.id, input);
         }
         let events = self.game.tick_skirmish(&inputs, protected);
+        for bot in &mut self.bots {
+            // The final spread ray can cross a friendly even when the aim ray
+            // was clear. Reposition instead of retrying the same blocked shot.
+            if inputs.get(&bot.id).is_some_and(|input| input.fire)
+                && !events
+                    .iter()
+                    .any(|e| matches!(e.kind, EventKind::Shot { player, .. } if player == bot.id))
+                && let Some(engagement) = &mut bot.engagement
+            {
+                engagement.next_shot = now + 20;
+                engagement.step_until = now;
+                bot.stats.obstructed += 1;
+            }
+            let stats = &mut bot.stats;
+            let stuck = inputs.contains_key(&bot.id)
+                && self
+                    .game
+                    .players()
+                    .find(|p| p.id == bot.id)
+                    .is_some_and(|p| {
+                        p.alive()
+                            && p.motion.velocity.length_squared() < 0.0001
+                            && bot
+                                .route
+                                .front()
+                                .is_some_and(|next| next.distance(p.motion.position) > 0.5)
+                    });
+            stats.stalled = if stuck { stats.stalled + 1 } else { 0 };
+            stats.longest_stall = stats.longest_stall.max(stats.stalled);
+        }
         for event in &events {
             match event.kind {
+                EventKind::Damage { attacker, .. } => {
+                    if let Some(bot) = self.bots.iter_mut().find(|bot| bot.id == attacker) {
+                        bot.stats.hits += 1;
+                    }
+                }
                 EventKind::Shot { player, .. } => {
                     if let Some(bot) = self.bots.iter_mut().find(|bot| bot.id == player) {
                         bot.after_shot(event.tick, &mut self.rng);
@@ -468,6 +550,8 @@ impl Skirmish {
                     bot.replan_at = now;
                     bot.route.clear();
                     bot.last_seen = None;
+                    bot.detour = None;
+                    bot.avoid = None;
                     bot.last_progress = None;
                     if let Some(patrol) = &mut bot.patrol {
                         patrol.next = patrol
@@ -492,9 +576,84 @@ impl Skirmish {
     }
 }
 
+struct Situation<'a> {
+    arena: &'a Arena,
+    actors: &'a [crate::BodyPose],
+    target: crate::BodyPose,
+    alive: bool,
+}
+
 impl Bot {
+    fn steer(&mut self, scene: &Situation, pos: Vec3, travel: Vec3, now: Tick) -> Vec3 {
+        if let Some((dir, until)) = self.detour {
+            if now < until && self.stats.stalled < 8 {
+                return dir * 0.70;
+            }
+            self.detour = None;
+        }
+        if travel == Vec3::ZERO {
+            return travel;
+        }
+        let forward = travel.normalize();
+        let ahead = pos + forward * 0.48;
+        let blocker = scene
+            .actors
+            .iter()
+            .map(|p| p.player)
+            .filter(|p| {
+                p.id != self.id
+                    && (p.position.y - pos.y).abs() < 1.5
+                    && (p.position - pos).dot(forward) > 0.
+                    && (p.position - ahead).with_y(0.).abs().max_element() < 0.70
+            })
+            .min_by_key(|p| p.id);
+        if blocker.is_none() && self.stats.stalled < 6 {
+            return travel;
+        }
+        let yield_path = blocker.is_some_and(|p| p.id < self.id);
+        let side = Vec3::Y.cross(forward);
+        let away = blocker.map_or(-forward, |p| {
+            (pos - p.position).with_y(0.).normalize_or_zero()
+        });
+        let preferred = if side.dot(away) < -0.05 { -side } else { side };
+        let back = if yield_path { 0.65 } else { 0.18 };
+        let choice = [
+            preferred + away * back,
+            -preferred + away * back,
+            away,
+            -forward,
+            preferred,
+            -preferred,
+        ]
+        .into_iter()
+        .map(Vec3::normalize_or_zero)
+        .find(|&dir| {
+            Navigation::can_strafe(scene.arena, pos, dir * 0.85)
+                && scene.actors.iter().all(|p| {
+                    p.player.id == self.id
+                        || (p.player.position.y - pos.y).abs() >= 1.5
+                        || [0.12, 0.42, 0.8].into_iter().all(|step| {
+                            (p.player.position - pos - dir * step)
+                                .with_y(0.)
+                                .abs()
+                                .max_element()
+                                >= crate::PLAYER_RADIUS * 2.
+                        })
+                })
+        });
+        if let Some(dir) = choice {
+            self.detour = Some((dir, now + if yield_path { 16 } else { 11 }));
+            self.avoid = Some((blocker.map_or(ahead, |p| p.position), now + 95));
+            self.replan_at = now + 12;
+            return dir * 0.70;
+        }
+        travel
+    }
+
     fn after_shot(&mut self, now: Tick, rng: &mut u64) {
+        self.stats.shots += 1;
         if let Some(engagement) = &mut self.engagement {
+            engagement.error = pick(rng, 201) as f32 / 100. - 1.;
             engagement.remaining -= 1;
             engagement.next_shot = if engagement.remaining == 0 {
                 engagement.remaining = 2 + pick(rng, 2) as u8;
@@ -508,48 +667,89 @@ impl Bot {
     fn input(
         &mut self,
         nav: &Navigation,
-        arena: &Arena,
+        scene: &Situation,
         actor: PlayerState,
-        target: PlayerState,
         now: Tick,
         rng: &mut u64,
     ) -> PlayerInput {
         let position = actor.motion.position;
-        let center = target.motion.position + Vec3::Y * target.motion.height() * 0.70;
-        let offset = center - actor.motion.eye();
+        let arena = scene.arena;
+        let eye = actor.motion.eye();
+        let target = scene.target.player;
+        let samples = scene.target.samples();
+        let offset = samples[0] - eye;
         let range = offset.length();
-        let tracking = self.engagement.is_some();
-        let sight = target.alive()
+        let tracking = self.engagement.as_ref().is_some_and(|e| now - e.seen <= 12);
+        let visible = (scene.alive
             && (0.01..BOT_SIGHT_RANGE).contains(&range)
-            && (tracking || range < 3.0 || offset.dot(look(actor.motion.yaw, 0.0)) >= range * 0.17)
-            && can_see(arena, actor.motion.eye(), center);
+            && (tracking || range < 3. || offset.dot(look(actor.motion.yaw, 0.)) >= range * 0.17))
+            .then(|| samples.into_iter().find(|&p| can_see(arena, eye, p)))
+            .flatten();
+        let sight = visible.is_some();
+        let offset = visible.unwrap_or(samples[0]) - eye;
+        let range = offset.length().max(0.001);
         if sight {
-            self.engagement.get_or_insert_with(|| Engagement {
-                next_shot: now + self.difficulty.reaction_ticks() + pick(rng, 21) as Tick,
-                remaining: 2 + pick(rng, 2) as u8,
-            });
-            self.last_seen = Some((target.motion.position, now + 4 * TICK_HZ as Tick));
-        } else {
+            self.engagement
+                .get_or_insert_with(|| Engagement {
+                    seen: now,
+                    step_until: now,
+                    side: Vec3::ZERO,
+                    error: pick(rng, 201) as f32 / 100. - 1.,
+                    next_shot: now + self.difficulty.reaction_ticks() + pick(rng, 21) as Tick,
+                    remaining: 2 + pick(rng, 2) as u8,
+                })
+                .seen = now;
+            self.last_seen = Some((target.position, now + 4 * TICK_HZ as Tick));
+        } else if !tracking || !scene.alive {
             self.engagement = None;
         }
-        let travel = if sight && range < 20.0 {
+        let reloading = actor.loadout.magazine == 0 || actor.loadout.reload_at.is_some();
+        let avoid = self.avoid.filter(|(_, until)| now < *until).map(|(p, _)| p);
+        // More experienced bots brake earlier, especially on long shots.
+        let settle = match self.difficulty {
+            Difficulty::Cadet => 2,
+            Difficulty::Standard => 6,
+            Difficulty::Veteran => 12,
+        };
+        let bracing = sight
+            && !reloading
+            && self
+                .engagement
+                .as_ref()
+                .is_some_and(|e| now + settle >= e.next_shot);
+        let in_cover = !sight
+            && reloading
+            && self.last_seen.is_some_and(|(p, expires)| {
+                now < expires && !can_see(arena, eye, p + Vec3::Y * 1.55)
+            });
+        let travel = if in_cover || bracing {
+            self.route.clear();
+            self.replan_at = now;
+            self.detour = None;
+            Vec3::ZERO
+        } else if sight && (range < 20. || reloading) {
             self.replan_at = now;
             self.route.clear();
             self.last_progress = None;
-            let across = Vec3::Y.cross(offset).normalize_or_zero();
-            let sign = if (now / 93 + self.id as Tick) & 1 == 0 {
-                1.0
-            } else {
-                -1.0
-            };
-            let side = across * sign;
-            if Navigation::can_strafe(arena, position, side * 1.25) {
-                side * 0.6
-            } else if Navigation::can_strafe(arena, position, -side * 1.25) {
-                -side * 0.6
-            } else {
-                Vec3::ZERO
+            let engagement = self.engagement.as_mut().unwrap();
+            if now >= engagement.step_until {
+                let across = Vec3::Y.cross(offset).normalize_or_zero();
+                let retreat = -offset.with_y(0.).normalize_or_zero();
+                let side = if pick(rng, 2) == 0 { across } else { -across };
+                let shelter = reloading || engagement.next_shot > now + 15;
+                engagement.side = [side, -side, retreat]
+                    .into_iter()
+                    .filter(|&dir| Navigation::can_strafe(arena, position, dir * 1.35))
+                    .max_by_key(|&dir| {
+                        let covered = !can_see(arena, samples[1], eye + dir * 1.35);
+                        i32::from(covered == shelter) * 4
+                            + i32::from(dir == side) * 2
+                            + i32::from(dir != retreat)
+                    })
+                    .unwrap_or_default();
+                engagement.step_until = now + 14 + pick(rng, 18) as Tick;
             }
+            engagement.side * 0.58
         } else {
             if now >= self.replan_at {
                 self.replan_at = now + 35 + pick(rng, 13) as Tick;
@@ -565,13 +765,13 @@ impl Bot {
                     .filter(|&(_, expires)| now < expires)
                     .and_then(|(point, _)| nav.nearest(arena, point));
                 if let Some(destination) = destination {
-                    self.route = nav.path(arena, position, destination);
+                    self.route = nav.path_around(arena, position, destination, avoid);
                 } else if let Some(objective) = self.objective {
                     self.route.clear();
                     if position.distance(objective) > 0.8
                         && let Some(destination) = nav.nearest(arena, objective)
                     {
-                        self.route = nav.path(arena, position, destination);
+                        self.route = nav.path_around(arena, position, destination, avoid);
                         if self
                             .route
                             .back()
@@ -590,7 +790,7 @@ impl Bot {
                     } else {
                         nav.reachable[pick(rng, nav.reachable.len())]
                     };
-                    self.route = nav.path(arena, position, destination);
+                    self.route = nav.path_around(arena, position, destination, avoid);
                 }
             }
             while self
@@ -605,21 +805,23 @@ impl Bot {
             })
         };
 
-        let sway = ((now % 120) as f32 * TAU / 120.0 + self.id as f32).sin()
+        let travel = self.steer(scene, position, travel, now);
+        let sway = self.engagement.as_ref().map_or(0., |e| e.error)
             * match self.difficulty {
-                Difficulty::Cadet => 2.0,
-                Difficulty::Standard => 1.0,
-                Difficulty::Veteran => 0.55,
-            };
+                Difficulty::Cadet => 1.65,
+                Difficulty::Standard => 0.96,
+                Difficulty::Veteran => 0.36,
+            }
+            * (0.125 / range).min(0.025);
         let desired_yaw = if sight {
-            heading(offset) + sway * 0.035
+            heading(offset) + sway
         } else if travel.length_squared() > 0.001 {
             heading(travel)
         } else {
             actor.motion.yaw
         };
         let desired_pitch = if sight {
-            (offset.y / range).asin() + sway * 0.014
+            (offset.y / range).asin() + sway * 0.45
         } else {
             0.0
         };
@@ -628,6 +830,42 @@ impl Bot {
         let yaw = wrap_angle(actor.motion.yaw + turn.clamp(-0.075, 0.075));
         let pitch = (actor.motion.pitch + tilt.clamp(-0.045, 0.045))
             .clamp(-PlayerInput::MAX_PITCH, PlayerInput::MAX_PITCH);
+        let ready = sight && self.engagement.as_ref().is_some_and(|e| now >= e.next_shot);
+        let ray = look(yaw, pitch);
+        let fire = ready
+            && !reloading
+            && scene
+                .target
+                .hit(eye, ray, arena.cast(eye, ray, range + 1.))
+                .is_some_and(|(at, _)| {
+                    !scene.actors.iter().any(|p| {
+                        p.player.id != self.id
+                            && p.player.team == actor.team
+                            && p.hit(eye, ray, at).is_some()
+                    })
+                });
+        if reloading {
+            self.stats.reloading += 1;
+        } else if ready && !fire {
+            self.stats.obstructed += 1;
+            if let Some(e) = &mut self.engagement {
+                e.error *= 0.4;
+                if turn.abs() < 0.04 && tilt.abs() < 0.04 {
+                    e.next_shot = now + 12;
+                    e.step_until = now;
+                }
+            }
+        } else if fire {
+            self.stats.firing += 1;
+        } else if sight {
+            self.stats.reacting += 1;
+        } else if self.detour.is_some() {
+            self.stats.yielding += 1;
+        } else if travel != Vec3::ZERO {
+            self.stats.travelling += 1;
+        } else {
+            self.stats.guarding += 1;
+        }
         PlayerInput {
             yaw,
             pitch,
@@ -635,13 +873,7 @@ impl Bot {
             strafe: travel
                 .dot(Vec3::new(yaw.cos(), 0.0, yaw.sin()))
                 .clamp(-1.0, 1.0),
-            fire: sight
-                && self
-                    .engagement
-                    .as_ref()
-                    .is_some_and(|engagement| now >= engagement.next_shot)
-                && turn.abs() < 0.095
-                && tilt.abs() < 0.08,
+            fire,
             reload: actor.loadout.magazine == 0 || (!sight && actor.loadout.magazine <= 5),
             select: (actor.loadout.weapon == Weapon::Pulse
                 && actor.loadout.magazine == 0
@@ -683,6 +915,211 @@ fn pick(seed: &mut u64, count: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_shot_accounts_for_range_and_difficulty() {
+        let mut s = Skirmish::new(crate::test_lane(0.), 1, 4).unwrap();
+        for distance in [8., 16., 32.] {
+            let mut previous = Tick::MAX;
+            let mut previous_hits = 0;
+            for difficulty in Difficulty::ALL {
+                let mut hits = 0;
+                let mut delay = 0;
+                let mut reversals = 0;
+                for seed in 1..=100 {
+                    let mut game =
+                        Game::with_rules(s.game.arena().clone(), MatchRules::default(), seed)
+                            .unwrap();
+                    let local = game.join().unwrap();
+                    let id = game.join_skirmish_bot().unwrap();
+                    game.start_skirmish();
+                    assert!(game.relocate(local, Vec3::Z * (8. - distance), PI));
+                    let bot = &mut s.bots[0];
+                    bot.engagement = None;
+                    bot.difficulty = difficulty;
+                    bot.last_seen = None;
+                    bot.route.clear();
+                    bot.replan_at = 0;
+                    bot.last_progress = None;
+                    let mut rng = seed;
+                    let mut side = 0.;
+                    for now in 0..=90 {
+                        let actor = game.players().find(|p| p.id == id).unwrap();
+                        let input = bot.input(
+                            &s.nav,
+                            &Situation {
+                                arena: game.arena(),
+                                actors: &[],
+                                target: game.pose(local),
+                                alive: true,
+                            },
+                            actor,
+                            now,
+                            &mut rng,
+                        );
+                        if input.strafe.abs() > 0.1 {
+                            reversals += i32::from(side * input.strafe < 0.);
+                            side = input.strafe;
+                        }
+                        let events = game.tick_skirmish(&BTreeMap::from([(id, input)]), None);
+                        if events
+                            .iter()
+                            .any(|e| matches!(e.kind, EventKind::Shot { .. }))
+                        {
+                            assert!(now >= difficulty.reaction_ticks());
+                            delay += now;
+                            hits += i32::from(
+                                events
+                                    .iter()
+                                    .any(|e| matches!(e.kind, EventKind::Damage { .. })),
+                            );
+                            break;
+                        }
+                        assert!(
+                            now < 90,
+                            "no first shot at {distance} for {difficulty:?}, seed={seed}"
+                        );
+                    }
+                }
+                println!(
+                    "{distance}m {difficulty:?} ticks={:.2} hits={hits}/100 reversals={reversals}",
+                    delay as f64 / 100.
+                );
+                assert!(delay < previous && hits >= previous_hits && hits > 0);
+                previous = delay;
+                previous_hits = hits;
+            }
+        }
+    }
+
+    #[test]
+    fn relay_and_furnace_bots_hold_fire_when_allies_cross() {
+        for (map, operation) in [(Arena::bundled(), false), (Arena::furnace_quay(), true)] {
+            let name = map.name().to_owned();
+            let mut s = Skirmish::build(map, 4, 4, operation).unwrap();
+            for tick in 1..=3600 {
+                let events = s.tick(PlayerInput::default());
+                assert!(
+                    !events.iter().any(|e| matches!(
+                        e.kind,
+                        EventKind::Shot {
+                            surface: crate::Impact::Friendly,
+                            ..
+                        }
+                    )),
+                    "{name} tick {tick}"
+                );
+            }
+            let results = s
+                .bot_stats()
+                .map(|(_, b)| (b.shots, b.hits))
+                .collect::<Vec<_>>();
+            println!("{name} (shots,hits)={results:?}");
+            assert!(results.iter().any(|&(_, hits)| hits > 0));
+        }
+    }
+
+    #[test]
+    fn peek_tracking_cover_and_teammates_gate_fire() {
+        let mut s = Skirmish::new(crate::test_lane(1.45), 1, 4).unwrap();
+        let target = s.game.pose(s.local);
+        let shooter = s.game.players().find(|p| p.id == s.bots[0].id).unwrap();
+        assert_eq!(s.game.observe(shooter.id).unwrap().visible.len(), 1);
+        let mut ally = s.game.pose(shooter.id);
+        ally.player.id = 3;
+        ally.player.position = Vec3::ZERO;
+        let covered = crate::test_lane(2.);
+        let mut decide = |bot: &mut Bot, now, arena: &Arena, actors: &[crate::BodyPose]| {
+            bot.input(
+                &s.nav,
+                &Situation {
+                    arena,
+                    actors,
+                    target,
+                    alive: true,
+                },
+                shooter,
+                now,
+                &mut s.rng,
+            )
+        };
+        let bot = &mut s.bots[0];
+        for now in 1..=120 {
+            assert!(!decide(bot, now, &covered, &[]).fire);
+            assert!(bot.engagement.is_none());
+        }
+        let lane = s.game.arena();
+        assert!(!decide(bot, 121, lane, &[]).fire);
+        let planned = bot.engagement.as_ref().unwrap().next_shot;
+        for now in 122..planned - 1 {
+            assert!(!decide(bot, now, lane, &[]).fire);
+        }
+        assert!(!decide(bot, planned - 1, &covered, &[]).fire);
+        assert_eq!(bot.engagement.as_ref().unwrap().next_shot, planned);
+        assert!(decide(bot, planned, lane, &[]).fire);
+        assert!(!decide(bot, planned + 1, lane, &[ally]).fire);
+        for now in planned + 2..=planned + 16 {
+            assert!(!decide(bot, now, &covered, &[]).fire);
+        }
+        assert!(bot.engagement.is_none());
+        assert!(!decide(bot, planned + 17, lane, &[]).fire);
+    }
+
+    #[test]
+    fn breakwater_bots_keep_making_progress() {
+        for count in [4, 8] {
+            for seed in [1, 4, 8, 16, 42, 99] {
+                let mut s =
+                    Skirmish::with_operation(Arena::breakwater_terminal(), count, seed).unwrap();
+                let mut previous = bot_positions(&s);
+                let mut stalled = [0; 8];
+                let mut peak = 0;
+                for tick in 1..=3600 {
+                    let events = s.tick(PlayerInput {
+                        yaw: -0.55,
+                        ..Default::default()
+                    });
+                    assert!(!events.iter().any(|event| matches!(
+                        event.kind,
+                        EventKind::Shot {
+                            surface: crate::Impact::Friendly,
+                            ..
+                        }
+                    )));
+                    for (i, bot) in s.bots.iter().enumerate() {
+                        let actor = s.game.players().find(|a| a.id == bot.id).unwrap();
+                        let pos = actor.motion.position;
+                        let stuck = actor.alive()
+                            && tick > bot.deploy_at
+                            && bot.route.front().is_some_and(|p| p.distance(pos) > 0.5)
+                            && pos.distance_squared(previous[i]) < 1e-8;
+                        previous[i] = pos;
+                        stalled[i] = if stuck { stalled[i] + 1 } else { 0 };
+                        peak = peak.max(stalled[i]);
+                        assert!(
+                            peak <= 120,
+                            "count={count} seed={seed} tick={tick} bot={} pos={pos}",
+                            bot.id
+                        );
+                        if actor.alive() {
+                            for other in s.game.players().filter(|a| a.alive() && a.id < actor.id) {
+                                let delta = (pos - other.motion.position).abs();
+                                assert!(
+                                    delta.y >= crate::STAND_HEIGHT
+                                        || delta.x.max(delta.z)
+                                            >= 2. * crate::PLAYER_RADIUS - 0.0001
+                                );
+                            }
+                        }
+                    }
+                }
+                println!(
+                    "count={count} seed={seed} longest={peak} shots={:?}",
+                    s.bot_stats().map(|(_, b)| b.shots).collect::<Vec<_>>()
+                );
+                assert!(s.bot_stats().all(|(_, b)| b.longest_stall <= 120));
+            }
+        }
+    }
 
     fn bot_positions(session: &Skirmish) -> Vec<Vec3> {
         session

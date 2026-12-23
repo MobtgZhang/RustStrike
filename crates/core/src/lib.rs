@@ -7,7 +7,7 @@ pub type PlayerId = u32;
 pub type Tick = u64;
 pub const TICK_HZ: u32 = 60;
 pub const TICK_SECONDS: f32 = 1.0 / TICK_HZ as f32;
-pub const RULES_VERSION: u16 = 1;
+pub const RULES_VERSION: u16 = 2;
 pub const PLAYER_RADIUS: f32 = 0.31;
 pub const STAND_HEIGHT: f32 = 1.78;
 pub const CROUCH_HEIGHT: f32 = 1.12;
@@ -93,6 +93,8 @@ pub struct PlayerInput {
     pub crouch: bool,
     pub walk: bool,
     pub fire: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_tick: Option<Tick>,
     pub reload: bool,
     pub select: Option<Weapon>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -234,6 +236,24 @@ pub struct VisiblePlayer {
     pub yaw: f32,
     pub crouching: bool,
     pub target: bool,
+    pub pitch: f32,
+    pub velocity: Vec3,
+    pub grounded: bool,
+    pub phase: f32,
+    pub weapon: Weapon,
+    pub reload: f32,
+    pub kick: f32,
+    pub flinch: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Impact {
+    Body,
+    Friendly,
+    Metal,
+    Wood,
+    Stone,
+    Miss,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -248,6 +268,17 @@ pub enum EventKind {
     Shot {
         player: PlayerId,
         impact: Vec3,
+        surface: Impact,
+        origin: Vec3,
+        aim: Vec3,
+        direction: Vec3,
+        sample_tick: Tick,
+    },
+    // Receiver-specific, quantized sound. Never contains an emitter ID or position.
+    Gunshot {
+        sector: i8,
+        elevation: i8,
+        volume: u8,
     },
     Reload {
         player: PlayerId,
@@ -257,6 +288,7 @@ pub enum EventKind {
         victim: PlayerId,
         amount: u8,
         critical: bool,
+        bearing: i8,
     },
     Eliminated {
         attacker: PlayerId,
@@ -268,6 +300,7 @@ impl GameEvent {
     pub fn visible_to(&self, player: PlayerId) -> bool {
         match self.kind {
             EventKind::RoundChanged(_) => true,
+            EventKind::Gunshot { .. } => false,
             EventKind::Shot { player: owner, .. } | EventKind::Reload { player: owner } => {
                 owner == player
             }

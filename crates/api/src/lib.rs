@@ -14,7 +14,7 @@ mod replay;
 pub mod testing;
 pub use replay::{Replay, ReplayRecorder};
 
-pub const API_VERSION: u16 = 1;
+pub const API_VERSION: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccessMode {

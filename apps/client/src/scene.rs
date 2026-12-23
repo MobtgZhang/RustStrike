@@ -6,8 +6,8 @@ use std::{
 use font8x8::{BASIC_FONTS, UnicodeFonts};
 use glam::Vec3;
 use ruststrike_core::{
-    Kit, Motion, Observation, RELAY_OBJECTIVE_VERSION, RelayObjective, RoundPhase, TICK_HZ, Team,
-    Tick, Weapon,
+    Impact, Kit, Motion, Observation, RELAY_OBJECTIVE_VERSION, RelayObjective, RoundPhase, TICK_HZ,
+    Team, Tick, Weapon,
 };
 use ruststrike_gameplay::{
     Arena, Bounds, Material, ObjectiveSite, Operation, OperationMode, OperationStatus,
@@ -19,7 +19,6 @@ use crate::{
     avatar::Operators,
     content::{Catalog, Placement},
     interface_font,
-    session::VisiblePose,
     vulkan::Vertex,
 };
 
@@ -32,6 +31,7 @@ const AMBER: Color = [1.0, 0.54, 0.22, 1.0];
 const EDGE: Color = [0.15, 0.24, 0.35, 0.92];
 
 pub struct Scene {
+    impacts: std::collections::VecDeque<(Instant, Vec3, Impact)>,
     fixed: Rc<[Vertex]>,
     dynamic: Vec<Vertex>,
     operators: Operators,
@@ -50,17 +50,28 @@ impl Scene {
         let mut mesh = Vec::new();
         sky(&mut mesh, bounds);
         floor(&mut mesh, arena);
+        // Cap the one-time visibility bake on dense user-authored maps.
+        let mut budget = if detailed { 18000 } else { 0 };
         for surface in arena.solids() {
-            material_faces(&mut mesh, corners(surface.bounds), surface.material);
+            material_faces(
+                &mut mesh,
+                corners(surface.bounds),
+                surface.material,
+                arena,
+                &mut budget,
+            );
             if detailed {
                 detail(&mut mesh, surface.bounds, surface.material);
+                if matches!(surface.material, Material::Steel) {
+                    doorway(&mut mesh, arena, surface.bounds);
+                }
             }
         }
         for ramp in arena.ramps() {
-            wedge(&mut mesh, *ramp);
+            wedge(&mut mesh, *ramp, arena, &mut budget);
         }
         for sign in arena.signs() {
-            sign_mesh(&mut mesh, sign);
+            sign_mesh(&mut mesh, arena, sign);
         }
         for pipe in arena.pipes() {
             pipe_mesh(&mut mesh, *pipe);
@@ -122,6 +133,7 @@ impl Scene {
             }
         }
         Self {
+            impacts: Default::default(),
             fixed: mesh.into(),
             dynamic: Vec::new(),
             operators,
@@ -130,7 +142,10 @@ impl Scene {
 
     pub fn update(
         &mut self,
-        players: &[VisiblePose],
+        arena: &Arena,
+        players: &[ruststrike_core::VisiblePlayer],
+        debug: bool,
+        now: Instant,
         eye: Vec3,
         operation: Option<OperationView<'_>>,
     ) {
@@ -138,11 +153,55 @@ impl Scene {
         if let Some(operation) = operation {
             objective_markers(&mut self.dynamic, operation);
         }
-        for pose in players {
-            crate::avatar::draw(&mut self.dynamic, &self.operators, pose, eye);
+        for &player in players {
+            let pose = ruststrike_gameplay::BodyPose::new(arena, player);
+            let sunlit = sees_sky(arena, pose.samples()[1], SUN.normalize());
+            contact_shadow(&mut self.dynamic, arena, &pose, sunlit);
+            let start = self.dynamic.len();
+            crate::avatar::draw(&mut self.dynamic, &self.operators, &pose, eye);
+            if !sunlit {
+                for vertex in &mut self.dynamic[start..] {
+                    vertex.color[3] = 0.24;
+                }
+            }
+            if debug {
+                draw_zones(&mut self.dynamic, &pose, eye);
+            }
+        }
+        self.impacts
+            .retain(|(at, _, _)| now.saturating_duration_since(*at).as_secs_f32() < 3.);
+        for &(at, point, surface) in &self.impacts {
+            let age = now.saturating_duration_since(at).as_secs_f32();
+            let view = (eye - point).normalize_or_zero();
+            let across = Vec3::Y.cross(view).normalize_or_zero();
+            let up = view.cross(across);
+            let tint = match surface {
+                Impact::Metal => [1., 0.72, 0.23, 1.],
+                Impact::Wood => [0.96, 0.61, 0.27, 1.],
+                _ => [0.82, 0.82, 0.74, 1.],
+            };
+            let size = 0.037 + 0.09 * (1. - age * 8.).max(0.);
+            surface_quad(
+                &mut self.dynamic,
+                [across, up, -across, -up].map(|v| point + view * 0.018 + v * size),
+                if age < 0.10 {
+                    tint
+                } else {
+                    [0.045, 0.036, 0.029, 1.]
+                },
+                7,
+            );
         }
     }
 
+    pub fn impact(&mut self, now: Instant, point: Vec3, surface: Impact) {
+        if matches!(surface, Impact::Metal | Impact::Wood | Impact::Stone) {
+            if self.impacts.len() >= 32 {
+                self.impacts.pop_front();
+            }
+            self.impacts.push_back((now, point, surface));
+        }
+    }
     pub fn vertices(&self) -> (&Rc<[Vertex]>, &[Vertex]) {
         (&self.fixed, &self.dynamic)
     }
@@ -161,6 +220,81 @@ impl Scene {
                 LIGHT
             };
             site_ring(&mut self.dynamic, site, color);
+        }
+    }
+}
+
+fn contact_shadow(
+    mesh: &mut Vec<Vertex>,
+    arena: &Arena,
+    pose: &ruststrike_gameplay::BodyPose,
+    sunlit: bool,
+) {
+    let feet = pose.player.position;
+    let project = |p: Vec3| {
+        let start = p + Vec3::Y * 0.34;
+        let drop = arena.cast(start, -Vec3::Y, 0.8);
+        (0.01..0.79)
+            .contains(&drop)
+            .then_some(start - Vec3::Y * (drop - 0.012))
+    };
+    let mut patch = |center: Vec3, radius: f32, opacity: f32| {
+        let Some(c) = project(center) else {
+            return;
+        };
+        for i in 0..12 {
+            let edge = |j: f32| {
+                let (s, t) = (j * std::f32::consts::TAU / 12.).sin_cos();
+                project(center + Vec3::new(s, 0., t * 0.78) * radius)
+            };
+            if let (Some(a), Some(b)) = (edge(i as f32), edge((i + 1) as f32)) {
+                for (p, alpha) in [(c, opacity), (a, 0.), (b, 0.)] {
+                    mesh.push(Vertex {
+                        position: p.to_array(),
+                        color: [0.014, 0.021, 0.037, alpha],
+                        surface: 12,
+                    });
+                }
+            }
+        }
+    };
+    let head = pose.samples()[1];
+    let sun = SUN;
+    if sunlit {
+        let offset = -sun.with_y(0.) / sun.y * (head.y - feet.y);
+        for (fraction, radius) in [(0.28, 0.48), (0.65, 0.52), (0.85, 0.40), (1., 0.25)] {
+            patch(feet + offset * fraction, radius, 0.47);
+        }
+    }
+    patch(feet, 0.54, 0.43);
+    for side in [-1., 1.] {
+        let ankle = pose.transform(pose.leg(side)[2]);
+        patch(ankle.with_y(feet.y), 0.32, 0.74);
+    }
+}
+
+fn draw_zones(mesh: &mut Vec<Vertex>, pose: &ruststrike_gameplay::BodyPose, eye: Vec3) {
+    for zone in pose.zones() {
+        let local = zone.rotation.conjugate() * (eye - zone.center) / zone.radii;
+        let (a, b) = local.normalize_or_zero().any_orthonormal_pair();
+        for n in 0..24 {
+            let vertex = |i: usize, r: f32| {
+                let (s, c) = (i as f32 * std::f32::consts::TAU / 24.).sin_cos();
+                zone.center
+                    + zone.rotation * ((a * s + b * c) * zone.radii * r)
+                    + (eye - zone.center).normalize_or_zero() * 0.24
+            };
+            surface_quad(
+                mesh,
+                [
+                    vertex(n, 1.),
+                    vertex(n + 1, 1.),
+                    vertex(n + 1, 1.06),
+                    vertex(n, 1.06),
+                ],
+                if zone.critical { AMBER } else { AQUA },
+                7,
+            );
         }
     }
 }
@@ -221,46 +355,60 @@ pub fn overview(arena: &Arena) -> Motion {
     }
 }
 
+const SUN: Vec3 = Vec3::new(-0.53, 0.80, 0.42);
+
+fn sees_sky(arena: &Arena, origin: Vec3, direction: Vec3) -> bool {
+    let bounds = arena.bounds();
+    let reach = (bounds.max.y - origin.y) / direction.y;
+    let end = origin + direction * arena.cast(origin, direction, reach);
+    end.y >= bounds.max.y - 0.002 || end.x <= bounds.min.x + 0.002 || end.z >= bounds.max.z - 0.002
+}
+
 fn floor(mesh: &mut Vec<Vertex>, arena: &Arena) {
     let bounds = arena.bounds();
-    let material = arena.floor_material();
-    let across = (bounds.max.x - bounds.min.x).ceil().clamp(1.0, 64.0) as usize;
-    let down = (bounds.max.z - bounds.min.z).ceil().clamp(1.0, 64.0) as usize;
-    let width = (bounds.max.x - bounds.min.x) / across as f32;
-    let depth = (bounds.max.z - bounds.min.z) / down as f32;
-    let lights = [
-        Vec3::new(-0.53, 0.80, 0.42).normalize(),
-        Vec3::new(-0.64, 0.75, 0.35).normalize(),
-    ];
+    let span = bounds.max - bounds.min;
+    let shape = [span.x, span.z].map(|d| d.ceil().clamp(1., 80.) as usize);
+    let points = corners(bounds);
+    let floor = [0, 1, 2, 3].map(|i| points[i]);
+    bake_face(mesh, arena, floor, Vec3::Y, arena.floor_material(), shape);
+}
+
+// Encode sunlight in the otherwise unused alpha channel of opaque geometry.
+// Ray tests are done once per shared grid point, never in the frame loop.
+fn bake_face(
+    mesh: &mut Vec<Vertex>,
+    arena: &Arena,
+    face: [Vec3; 4],
+    normal: Vec3,
+    material: Material,
+    [across, down]: [usize; 2],
+) {
+    let bounds = arena.bounds();
+    let lights = [SUN.normalize(), Vec3::new(-0.60, 0.78, 0.37).normalize()];
     let mut grid = Vec::with_capacity((across + 1) * (down + 1));
     for row in 0..=down {
         for column in 0..=across {
-            let point = Vec3::new(
-                bounds.min.x + column as f32 * width,
-                0.0,
-                bounds.min.z + row as f32 * depth,
-            );
-            let sample = point.clamp(
-                bounds.min + Vec3::new(0.015, 0.015, 0.015),
+            let u = column as f32 / across as f32;
+            let v = row as f32 / down as f32;
+            let point = face[0].lerp(face[1], u).lerp(face[3].lerp(face[2], u), v);
+            let sample = (point + normal * 0.015).clamp(
+                bounds.min + Vec3::splat(0.015),
                 bounds.max - Vec3::splat(0.015),
             );
-            let light = lights
+            let sunlight = lights
                 .iter()
-                .map(|&direction| {
-                    let hit = arena.cast(sample, direction, 17.0);
-                    let end = sample + direction * hit;
-                    let boundary = end.x <= bounds.min.x + 0.002
-                        || end.x >= bounds.max.x - 0.002
-                        || end.z <= bounds.min.z + 0.002
-                        || end.z >= bounds.max.z - 0.002
-                        || end.y >= bounds.max.y - 0.002;
-                    if boundary || hit >= 16.99 { 1.0 } else { 0.64 }
-                })
-                .sum::<f32>()
+                .filter(|&&dir| normal.dot(dir) > 0. && sees_sky(arena, sample, dir))
+                .count() as f32
                 * 0.5;
+            let clearance = arena.cast(sample, normal, 1.);
+            let mut color = shade(
+                material.color(),
+                (0.80 + 0.20 * clearance) * (0.85 + 0.15 * sunlight),
+            );
+            color[3] = sunlight;
             grid.push(Vertex {
                 position: point.to_array(),
-                color: shade(material.color(), light),
+                color,
                 surface: surface(material),
             });
         }
@@ -284,7 +432,7 @@ pub(super) fn quad(mesh: &mut Vec<Vertex>, points: [Vec3; 4], color: Color) {
     surface_quad(mesh, points, color, 0);
 }
 
-fn surface_quad(mesh: &mut Vec<Vertex>, points: [Vec3; 4], color: Color, surface: u32) {
+pub(super) fn surface_quad(mesh: &mut Vec<Vertex>, points: [Vec3; 4], color: Color, surface: u32) {
     mesh.extend([0, 1, 2, 0, 2, 3].map(|index| Vertex {
         position: points[index].to_array(),
         color,
@@ -328,18 +476,18 @@ pub(super) fn corners(bounds: Bounds) -> [Vec3; 8] {
     ]
 }
 
-const BOX_FACES: [([usize; 4], f32); 6] = [
-    ([0, 1, 5, 4], 0.66),
-    ([1, 2, 6, 5], 0.83),
-    ([2, 3, 7, 6], 0.96),
-    ([3, 0, 4, 7], 0.74),
-    ([4, 5, 6, 7], 1.10),
-    ([0, 3, 2, 1], 0.58),
+const BOX_FACES: [[usize; 4]; 6] = [
+    [0, 1, 5, 4],
+    [1, 2, 6, 5],
+    [2, 3, 7, 6],
+    [3, 0, 4, 7],
+    [4, 5, 6, 7],
+    [0, 3, 2, 1],
 ];
 
 pub(super) fn faceted(mesh: &mut Vec<Vertex>, points: [Vec3; 8], base: [f32; 3]) {
-    for (face, light) in BOX_FACES {
-        quad(mesh, face.map(|index| points[index]), shade(base, light));
+    for face in BOX_FACES {
+        quad(mesh, face.map(|index| points[index]), shade(base, 1.));
     }
 }
 
@@ -356,19 +504,29 @@ fn surface(material: Material) -> u32 {
     }
 }
 
-fn material_faces(mesh: &mut Vec<Vertex>, points: [Vec3; 8], material: Material) {
-    for (face, light) in BOX_FACES {
-        let light = if matches!(material, Material::Lamp) {
-            1.0
+fn material_faces(
+    mesh: &mut Vec<Vertex>,
+    points: [Vec3; 8],
+    material: Material,
+    arena: &Arena,
+    budget: &mut usize,
+) {
+    for indices in BOX_FACES {
+        let face = indices.map(|i| points[i]);
+        let [a, b, c, d] = face;
+        let normal = (d - b).cross(c - a).normalize_or_zero();
+        let shape = [
+            a.distance(b).max(c.distance(d)),
+            a.distance(d).max(b.distance(c)),
+        ]
+        .map(|d| (d / 1.4).ceil().clamp(1., 48.) as usize);
+        let cost = (shape[0] + 1) * (shape[1] + 1);
+        if cost <= *budget && normal != Vec3::ZERO && !matches!(material, Material::Lamp) {
+            *budget -= cost;
+            bake_face(mesh, arena, face, normal, material, shape);
         } else {
-            light
-        };
-        surface_quad(
-            mesh,
-            face.map(|index| points[index]),
-            shade(material.color(), light),
-            surface(material),
-        );
+            surface_quad(mesh, face, shade(material.color(), 1.), surface(material));
+        }
     }
 }
 
@@ -380,7 +538,7 @@ fn sky(mesh: &mut Vec<Vertex>, bounds: Bounds) {
         min: Vec3::new(center.x - extent, -2.0, center.z - extent),
         max: Vec3::new(center.x + extent, bounds.max.y + extent, center.z + extent),
     });
-    for (face, _) in BOX_FACES {
+    for face in BOX_FACES {
         surface_quad(
             mesh,
             face.map(|index| points[index]),
@@ -390,7 +548,7 @@ fn sky(mesh: &mut Vec<Vertex>, bounds: Bounds) {
     }
 }
 
-fn sign_mesh(mesh: &mut Vec<Vertex>, sign: &Sign) {
+fn sign_mesh(mesh: &mut Vec<Vertex>, arena: &Arena, sign: &Sign) {
     let (normal, up) = match sign.facing {
         SignFacing::PosX => (Vec3::X, Vec3::Y),
         SignFacing::NegX => (Vec3::NEG_X, Vec3::Y),
@@ -403,19 +561,23 @@ fn sign_mesh(mesh: &mut Vec<Vertex>, sign: &Sign) {
     let origin = sign.center + normal * 0.008;
     let color = shade(sign.material.color(), 1.3);
     if !matches!(sign.facing, SignFacing::Up) {
+        // A backboard must be flush with solid cover. Unbacked lettering stays open.
         let width = (2.0 - start) * sign.scale;
         let height = 5.5 * sign.scale;
         let center = origin - normal * 0.004;
-        quad(
-            mesh,
-            [
-                center - right * width - up * height,
-                center + right * width - up * height,
-                center + right * width + up * height,
-                center - right * width + up * height,
-            ],
-            [0.052, 0.065, 0.070, 1.0],
-        );
+        let corners = [
+            center - right * width - up * height,
+            center + right * width - up * height,
+            center + right * width + up * height,
+            center - right * width + up * height,
+        ];
+        if corners
+            .into_iter()
+            .chain([center])
+            .all(|p| arena.cast(p, -normal, 0.12) < 0.12)
+        {
+            quad(mesh, corners, [0.052, 0.065, 0.070, 1.0]);
+        }
     }
     for (index, glyph) in sign.text.chars().enumerate() {
         let Some(bitmap) = BASIC_FONTS.get(glyph) else {
@@ -456,7 +618,6 @@ fn pipe_mesh(mesh: &mut Vec<Vertex>, pipe: Pipe) {
     };
     let tangent = axis.cross(reference).normalize();
     let binormal = tangent.cross(axis);
-    let sun = Vec3::new(-0.53, 0.80, 0.42).normalize();
     let rim = |index| {
         let (sine, cosine) = (std::f32::consts::TAU * index as f32 / 12.0).sin_cos();
         tangent * cosine + binormal * sine
@@ -465,13 +626,7 @@ fn pipe_mesh(mesh: &mut Vec<Vertex>, pipe: Pipe) {
         let centers = distance.map(|offset| pipe.start + axis * offset);
         for index in 0..12 {
             let directions = [rim(index), rim(index + 1)];
-            let light = 0.52
-                + 0.51
-                    * (directions[0] + directions[1])
-                        .normalize()
-                        .dot(sun)
-                        .max(0.0);
-            quad(
+            surface_quad(
                 mesh,
                 [
                     centers[0] + directions[0] * radii[0],
@@ -479,12 +634,18 @@ fn pipe_mesh(mesh: &mut Vec<Vertex>, pipe: Pipe) {
                     centers[1] + directions[1] * radii[1],
                     centers[1] + directions[0] * radii[1],
                 ],
-                shade(tint, light),
+                shade(tint, 1.),
+                11,
             );
         }
     };
     let length = delta.length();
-    let radius = pipe.radius;
+    // Non-solid service lines at eye level must never read as full-height cover.
+    let radius = pipe.radius.min(if pipe.start.y.min(pipe.end.y) < 2.0 {
+        0.065
+    } else {
+        0.14
+    });
     let material = pipe.material.color();
     ring([0.0, length], [radius; 2], material);
     let joints = (length / 1.7).floor().clamp(1.0, 9.0) as u32;
@@ -512,12 +673,12 @@ fn pipe_mesh(mesh: &mut Vec<Vertex>, pipe: Pipe) {
     ring([length; 2], [radius, 0.0], material);
 }
 
-fn wedge(mesh: &mut Vec<Vertex>, ramp: Ramp) {
+fn wedge(mesh: &mut Vec<Vertex>, ramp: Ramp, arena: &Arena, budget: &mut usize) {
     let mut points = corners(ramp.bounds);
     for point in &mut points[4..] {
         point.y = ramp.height_at(*point);
     }
-    material_faces(mesh, points, ramp.material);
+    material_faces(mesh, points, ramp.material, arena, budget);
     let min = ramp.bounds.min;
     let max = ramp.bounds.max;
     for row in 1..12 {
@@ -534,6 +695,98 @@ fn wedge(mesh: &mut Vec<Vertex>, ramp: Ramp) {
             point.y = ramp.height_at(*point) + 0.005;
         }
         quad(mesh, line, shade(ramp.material.color(), 0.65));
+    }
+}
+
+// Locate steel lintels supported by two jambs. All trim stays on the solid
+// side of the opening, including the safety scale at 25 cm intervals.
+fn doorway(mesh: &mut Vec<Vertex>, arena: &Arena, lintel: Bounds) {
+    let (lo, hi) = (lintel.min, lintel.max);
+    if !(2.0..=4.5).contains(&lo.y) || hi.x - lo.x < 2. || hi.z - lo.z > 2. || hi.y - lo.y < 0.25 {
+        return;
+    }
+    for (z, normal) in [(lo.z, -1.), (hi.z, 1.)] {
+        let jambs = [(lo.x, -1.), (hi.x, 1.)];
+        if !jambs.iter().all(|&(x, s)| {
+            arena.solids().iter().any(|solid| {
+                let b = solid.bounds;
+                b.min.y < 0.01
+                    && b.max.y >= lo.y
+                    && b.min.x <= x + s * 0.26
+                    && b.max.x >= x + s * 0.26
+                    && (if normal > 0. { b.max.z } else { b.min.z } - z).abs() < 0.001
+            })
+        }) {
+            continue;
+        }
+        let plate = |mesh: &mut Vec<Vertex>, x: f32, y: f32, w: f32, h: f32, d: f32, tint| {
+            let center = Vec3::new(x, y, z + normal * d);
+            let u = Vec3::X * w * 0.5;
+            let v = Vec3::Y * h * 0.5;
+            surface_quad(
+                mesh,
+                [
+                    center - u - v,
+                    center + u - v,
+                    center + u + v,
+                    center - u + v,
+                ],
+                shade(tint, 1.),
+                11,
+            );
+        };
+        let steel = [0.13, 0.18, 0.21];
+        let edge = [0.54, 0.56, 0.51];
+        let amber = [0.98, 0.53, 0.09];
+        plate(
+            mesh,
+            (lo.x + hi.x) * 0.5,
+            lo.y + 0.08,
+            hi.x - lo.x + 0.52,
+            0.16,
+            0.013,
+            steel,
+        );
+        plate(
+            mesh,
+            (lo.x + hi.x) * 0.5,
+            lo.y + 0.03,
+            hi.x - lo.x,
+            0.023,
+            0.017,
+            edge,
+        );
+        for (x, s) in jambs {
+            let point = |u, y, d| Vec3::new(x + u * s, y, z + normal * d);
+            plate(mesh, x + s * 0.13, lo.y * 0.5, 0.26, lo.y, 0.03, steel);
+            for (u, du) in [(0.03, -0.03), (0.23, 0.03)] {
+                surface_quad(
+                    mesh,
+                    [
+                        point(u, 0., 0.031),
+                        point(u + du, 0., 0.),
+                        point(u + du, lo.y, 0.),
+                        point(u, lo.y, 0.031),
+                    ],
+                    shade(edge, 0.8),
+                    11,
+                );
+            }
+            for k in 1..(lo.y * 4.) as usize {
+                let y = k as f32 * 0.25;
+                let w = if k % 4 == 0 { 0.155 } else { 0.08 };
+                plate(
+                    mesh,
+                    x + s * (0.04 + w * 0.5),
+                    y,
+                    w,
+                    0.045,
+                    0.034,
+                    if k <= 6 { amber } else { edge },
+                );
+                plate(mesh, x + s * 0.215, y + 0.06, 0.026, 0.026, 0.035, edge);
+            }
+        }
     }
 }
 
@@ -652,7 +905,11 @@ fn panel_details(mesh: &mut Vec<Vertex>, bounds: Bounds, material: Material) {
 pub struct Hud {
     mesh: Vec<Vertex>,
     hit: Option<Instant>,
+    critical: bool,
     hurt: Option<Instant>,
+    bearing: i8,
+    sound: Option<(Instant, i8, i8)>,
+    shot: Option<(Instant, Impact)>,
     operation_panel: bool,
 }
 
@@ -669,6 +926,9 @@ pub struct HudFrame<'info> {
     pub kit_keys: [&'info str; 2],
     pub scope_keys: [&'info str; 2],
     pub scope: Option<u8>,
+    pub fov: f32,
+    pub yaw: f32,
+    pub pitch: f32,
     pub replay: Option<(Tick, Tick, bool)>,
     pub diagnostics: bool,
     pub frame_ms: f32,
@@ -977,11 +1237,20 @@ impl Hud {
     pub fn vertices(&self) -> &[Vertex] {
         &self.mesh
     }
-    pub fn hit(&mut self) {
-        self.hit = Some(Instant::now());
+    pub fn hit(&mut self, now: Instant, critical: bool) {
+        self.hit = Some(now);
+        self.critical = critical;
     }
-    pub fn hurt(&mut self) {
-        self.hurt = Some(Instant::now());
+    pub fn hurt(&mut self, now: Instant, bearing: i8) {
+        self.hurt = Some(now);
+        self.bearing = bearing;
+    }
+    pub fn sound(&mut self, now: Instant, sector: i8, elevation: i8) {
+        self.sound = Some((now, sector, elevation));
+    }
+    pub fn shot(&mut self, now: Instant, surface: Impact) {
+        self.shot = Some((now, surface));
+        self.hit = None;
     }
 
     pub fn update(&mut self, frame: HudFrame<'_>) {
@@ -1008,6 +1277,40 @@ impl Hud {
             paint.scope_mask();
         }
 
+        if frame.locked || frame.replay.is_some() {
+            let mut cue = |sector: i8, elevation: i8, r: f32, color: Color| {
+                let angle = sector as f32 * std::f32::consts::PI / 8. - frame.yaw;
+                for i in -5..=5 {
+                    let a = angle + i as f32 * 0.034;
+                    paint.rect(
+                        [
+                            mid + a.sin() * r - 2.,
+                            height * 0.5 - a.cos() * r - 2.,
+                            4.,
+                            4.,
+                        ],
+                        color,
+                    );
+                }
+                if elevation != 0 {
+                    paint.text(
+                        mid + angle.sin() * (r + 17.) - 4.,
+                        height * 0.5 - angle.cos() * (r + 17.) - 4.,
+                        if elevation > 0 { "^" } else { "v" },
+                        1.,
+                        color,
+                    );
+                }
+            };
+            if let Some((at, sector, up)) = self.sound
+                && active(Some(at), 260)
+            {
+                cue(sector, up, 114., [1., 0.81, 0.46, 0.78]);
+            }
+            if active(self.hurt, 450) {
+                cue(self.bearing, 0, 86., [1., 0.15, 0.07, 1.]);
+            }
+        }
         if active(self.hurt, 140) {
             paint.rect([0.0, 0.0, width, 9.0], [0.84, 0.14, 0.07, 0.57]);
             paint.rect([0.0, height - 9.0, width, 9.0], [0.84, 0.14, 0.07, 0.57]);
@@ -1192,7 +1495,42 @@ impl Hud {
             }
             if player.alive() && (frame.locked || frame.replay.is_some()) {
                 let center = height / 2.0;
-                let color = if active(self.hit, 150) { AMBER } else { LIGHT };
+                let color = if active(self.hit, 150) {
+                    if self.critical {
+                        [1., 0.21, 0.10, 1.]
+                    } else {
+                        AMBER
+                    }
+                } else {
+                    LIGHT
+                };
+                let spread =
+                    ruststrike_gameplay::weapon_spread(player.loadout.weapon, player.motion);
+                let vertical = height * 0.5 * spread.tan() / (frame.fov * 0.5).tan();
+                let horizontal = vertical * frame.pitch.cos();
+                let gap = 3. + vertical;
+                let side_gap = 3. + horizontal;
+                if let Some((at, impact)) = self.shot
+                    && active(Some(at), 205)
+                {
+                    let (label, tint) = if active(self.hit, 205) {
+                        if self.critical {
+                            ("CRIT", [1., 0.28, 0.1, 1.])
+                        } else {
+                            ("HIT", AMBER)
+                        }
+                    } else {
+                        match impact {
+                            Impact::Friendly => ("ALLY", AQUA),
+                            Impact::Body => ("BLOCKED", MUTED),
+                            Impact::Miss => ("MISS", MUTED),
+                            Impact::Stone => ("STONE", LIGHT),
+                            Impact::Metal => ("METAL", LIGHT),
+                            Impact::Wood => ("WOOD", LIGHT),
+                        }
+                    };
+                    paint.center(center + gap + 34., label, 1., tint);
+                }
                 let span = if frame.scope.is_some() {
                     21.0
                 } else if active(self.hit, 150) {
@@ -1205,7 +1543,7 @@ impl Hud {
                 {
                     let half = thickness * 0.5;
                     paint.rect([mid - half, center - half, thickness, thickness], tint);
-                    for start in [-7.0 - span, 7.0] {
+                    for (start, y_start) in [(-side_gap - span, -gap - span), (side_gap, gap)] {
                         paint.rect(
                             [
                                 mid + start - offset,
@@ -1218,7 +1556,7 @@ impl Hud {
                         paint.rect(
                             [
                                 mid - half,
-                                center + start - offset,
+                                center + y_start - offset,
                                 thickness,
                                 span + 2.0 * offset,
                             ],
@@ -1548,5 +1886,53 @@ impl Paint<'_> {
         let text = interface_font::fit(text, size, self.width - 24.0);
         let left = (self.width - interface_font::width(&text, size)) * 0.5;
         self.interface_text(left, y + scale * 8.0, &text, size, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warehouse_trim_preserves_opening_and_backboards_need_cover() {
+        let arena = Arena::breakwater_terminal();
+        let mut trim = Vec::new();
+        for solid in arena
+            .solids()
+            .iter()
+            .filter(|s| matches!(s.material, Material::Steel))
+        {
+            doorway(&mut trim, &arena, solid.bounds);
+        }
+        assert!(!trim.is_empty());
+        for triangle in trim.chunks_exact(3) {
+            let p = triangle
+                .iter()
+                .map(|v| Vec3::from_array(v.position))
+                .sum::<Vec3>()
+                / 3.;
+            // Look both ways to include either side of each doorway.
+            assert!(
+                [Vec3::Z, -Vec3::Z]
+                    .iter()
+                    .any(|d| arena.cast(p + *d * 0.05, -*d, 0.10) < 0.10),
+                "unsupported trim {p}"
+            );
+        }
+        let mut sign = arena
+            .signs()
+            .iter()
+            .find(|s| s.text.contains("BONDED"))
+            .unwrap()
+            .clone();
+        let mut fixed = Vec::new();
+        sign_mesh(&mut fixed, &arena, &sign);
+        sign.center = Vec3::new(-35., 1.5, 17.);
+        let mut open = Vec::new();
+        sign_mesh(&mut open, &arena, &sign);
+        assert_eq!(fixed.len(), open.len() + 6);
+        assert!(arena.cast(sign.center + Vec3::Z, -Vec3::Z, 2.) >= 2.);
+        assert!(!sees_sky(&arena, Vec3::new(-35., 1.6, 0.), SUN.normalize()));
+        assert!(sees_sky(&arena, Vec3::new(0., 1.6, 52.), SUN.normalize()));
     }
 }

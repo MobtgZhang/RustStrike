@@ -481,6 +481,35 @@ impl Arena {
             )
     }
 
+    pub(crate) fn impact(&self, origin: Vec3, direction: Vec3, distance: f32) -> crate::Impact {
+        let limit = distance + 0.001;
+        let material = self
+            .solids
+            .iter()
+            .find(|s| s.bounds.ray(origin, direction, limit).is_some())
+            .map(|s| s.material)
+            .or_else(|| {
+                self.ramps
+                    .iter()
+                    .find(|r| r.ray(origin, direction, limit).is_some())
+                    .map(|r| r.material)
+            })
+            .unwrap_or(if (origin.y + direction.y * distance).abs() < 0.01 {
+                self.floor_material()
+            } else {
+                Material::Concrete
+            });
+        match material {
+            Material::Timber => crate::Impact::Wood,
+            Material::Steel
+            | Material::Grate
+            | Material::Copper
+            | Material::Amber
+            | Material::Aqua => crate::Impact::Metal,
+            _ => crate::Impact::Stone,
+        }
+    }
+
     pub fn cast(&self, origin: Vec3, direction: Vec3, limit: f32) -> f32 {
         let from_bounds = |start: f32, delta: f32, min: f32, max: f32| {
             if delta > 1e-6 {
