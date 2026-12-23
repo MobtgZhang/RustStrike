@@ -1,28 +1,30 @@
 # RustStrike
 
-RustStrike is an independent tactical FPS written in Rust. Its first-person client uses Vulkan directly through `ash`. Offline skirmishes, stationary practice, four original arenas, and seekable match replays share the same simulation as the authoritative 60 Hz dedicated server.
+RustStrike is an independent tactical first-person shooter written in Rust. Fight bots across four original arenas, practice your aim on a stationary target, or host a multiplayer match. The Vulkan client uses `ash` directly. Offline play, the authoritative 60 Hz server, and seekable replays share one simulation.
 
 ## Screenshots
+
+Select a screenshot to open the full 1280 × 800 capture. All four views come from the Vulkan client with 4× MSAA enabled.
 
 <table>
   <tr>
     <td width="50%">
-      <a href="assets/screenshots/breakwater-terminal.png"><img src="assets/screenshots/breakwater-terminal.png" alt="First-person view of Breakwater Terminal with the relay operation HUD" width="640"></a><br>
-      <strong>Breakwater Terminal</strong> · Relay activation
+      <a href="assets/screenshots/breakwater-terminal.png"><img src="assets/screenshots/breakwater-terminal.png" alt="Brick entrance and roof sign at the bonded warehouse in Breakwater Terminal" width="640"></a><br>
+      <strong>Breakwater Terminal</strong> · Bonded warehouse preview
     </td>
     <td width="50%">
-      <a href="assets/screenshots/furnace-quay.png"><img src="assets/screenshots/furnace-quay.png" alt="First-person view of Furnace Quay with the sample retrieval objective" width="640"></a><br>
+      <a href="assets/screenshots/furnace-quay.png"><img src="assets/screenshots/furnace-quay.png" alt="First-person approach to Furnace 03 with the sample retrieval objective on the HUD" width="640"></a><br>
       <strong>Furnace Quay</strong> · Sample retrieval
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <a href="assets/screenshots/relay-9-scope.png"><img src="assets/screenshots/relay-9-scope.png" alt="Circular 4x scope centered on a practice target at Relay 9" width="640"></a><br>
-      <strong>Relay 9</strong> · 4× target practice
+      <a href="assets/screenshots/relay-9-scope.png"><img src="assets/screenshots/relay-9-scope.png" alt="Critical hit on a Relay 9 training target through the 4× scope" width="640"></a><br>
+      <strong>Relay 9</strong> · Critical hit through the 4× scope
     </td>
     <td width="50%">
-      <a href="assets/screenshots/controls.png"><img src="assets/screenshots/controls.png" alt="Two-column Controls screen with keyboard and mouse bindings and the default magnification setting" width="640"></a><br>
-      <strong>Controls</strong> · Keyboard and mouse bindings
+      <a href="assets/screenshots/switchyard.png"><img src="assets/screenshots/switchyard.png" alt="An opponent beside the left edge of a metal barrier in Switchyard" width="640"></a><br>
+      <strong>Switchyard</strong> · Skirmish against bots
     </td>
   </tr>
 </table>
@@ -75,6 +77,24 @@ Build the dedicated server or a client without audio support separately.
 cargo build --locked --release -p ruststrike-server
 cargo build --locked --release -p ruststrike-client --no-default-features
 ```
+
+## Combat and Rendering
+
+The crosshair widens as weapon spread increases. Stop moving before firing for a tighter shot. Zoom narrows your field of view and reduces mouse sensitivity without changing weapon accuracy. Impact marks show where rounds landed, and the HUD distinguishes critical hits, body hits, friendly contact, and blocked shots.
+
+Bots yield to one another in narrow passages, check for teammates in the line of fire, and look for cover when reloading. Listen for the direction of nearby gunfire even when the shooter is out of sight. Walls reduce how far gunshots carry.
+
+To compare the visible character with the regions that register damage, start a training session with the overlay enabled. Hold the right mouse button to aim and press `V` to change magnification.
+
+```sh
+cargo run --locked -p ruststrike-client -- --training --hitboxes
+```
+
+The renderer uses directional lighting, material highlights, and contact shadows. Character motion and the 15 damage regions share a body pose. Online shots include the last displayed simulation tick so the server can check up to eight ticks of history for exposed opponents.
+
+Set `RUSTSTRIKE_MSAA=4` or `2` to request multisampling. The default and unsupported sample-count fallback are 1. Use `--metrics frames.csv` with a new file to measure frame times, visible players and upload size. For offline shots, `local_press_to_present_ms` measures the time from receiving the press to returning from presentation submission. Display scanout is outside this interval. Use `RUST_LOG=info,ruststrike_client=debug` for shot details and offline bot statistics.
+
+The client, server and Rust SDK now use API and protocol **v2**. Upgrade them together. Use the previous build for rules-v1 recordings. See the [protocol guide](docs/api/v1.md) and [combat verification guide](docs/development/verification.md#combat-regression-suite).
 
 ## Controls
 
