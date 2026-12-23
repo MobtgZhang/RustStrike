@@ -2,6 +2,11 @@
 
 ## 0.1.0 Development Candidate
 
+- Updated the SDK, network protocol and simulation rules to v2. Use a matching build for older recordings.
+- Preserved quick taps, aligned shot timing with visible poses and added bounded history for online hits. Added spread and impact feedback, directional sound cues and visible damage zone inspection.
+- Added bot yielding, tactical repositioning, multi-point visibility and friendly fire checks.
+- Added directional lighting, contact shadows, material highlights, weapon and gait animation, and optional Vulkan multisampling.
+
 - Added a first-person Vulkan client built with Rust and `ash`, with depth rendering, windowed presentation, and a HUD.
 - Added the original Relay 9 and Switchyard arenas, training targets, Pulse and Arc, team elimination, and a dedicated server.
 - Added Vulkan procedural surface textures and stride animation driven by visible player movement.
