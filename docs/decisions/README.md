@@ -4,8 +4,8 @@
 | --- | --- | --- |
 | 0001 | Rust stable, `ash`, and Vulkan 1.1 | Use Vulkan directly. `winit` handles windows and input and Naga compiles shaders during Cargo builds. The client owns the GPU lifetime. |
 | 0002 | Ordered entities and shared movement | The first version primarily models players. Ordered entities make replay, observation filtering, and headless benchmarks straightforward. Reassess a general-purpose ECS once entity complexity grows. |
-| 0003 | Dedicated-server authority | The SDK submits inputs for its own player. The 60 Hz server decides the first hit and round result. Clients predict local movement and interpolate remote players. Lag compensation requires further measurement and a fairness review. |
-| 0004 | [Bounded TCP with framed JSON](0004-transport.md) | Retain wire v1 for trusted local sessions after capacity and delay measurement. |
+| 0003 | Dedicated-server authority | The SDK submits inputs for its own player. The 60 Hz server decides the first hit and round result. Clients predict local movement and display the latest visible poses. Bounded rewind covers exposed enemies for up to eight ticks. Competitive fairness remains under review. |
+| 0004 | [Bounded TCP with framed JSON](0004-transport.md) | Wire v2 adds the displayed tick, pose fields, impact data and anonymous gunfire. |
 | 0005 | Scoped player observations | A session controls its own player. Remote observations are visibility-filtered in public and private matches. Private matches require a player token. OS accounts control local operation and files. The offline API can access the full state. |
 | 0006 | Versioned match recordings and checkpoints | JSONL records the map, rules, seed, inputs, events, and periodic checkpoints. Playback verifies the match with the same simulation before seeking or branching. Cross-platform floating-point equivalence requires separate verification. |
 | 0007 | Declarative maps and startup-only WASM rules | Maps and server settings use strict TOML. An operator may install a sandboxed module to override the match's integer settings. |
