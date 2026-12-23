@@ -1,5 +1,6 @@
 struct Transform {
     view_projection: mat4x4<f32>,
+    eye: vec4<f32>,
 }
 
 var<push_constant> transform: Transform;
@@ -9,6 +10,7 @@ struct WorldOutput {
     @location(0) color: vec4<f32>,
     @location(1) world: vec3<f32>,
     @location(2) @interpolate(flat) surface: u32,
+    @location(3) to_eye: vec3<f32>,
 }
 
 struct HudOutput {
@@ -23,7 +25,7 @@ fn vs_world(@location(0) position: vec3<f32>, @location(1) color: vec4<f32>,
     if surface == 9u || surface == 10u {
         clip.z = clip.w * 0.999999;
     }
-    return WorldOutput(clip, color, position, surface);
+    return WorldOutput(clip, color, position, surface, transform.eye.xyz - position);
 }
 
 fn noise_at(position: vec2<f32>) -> f32 {
@@ -45,7 +47,7 @@ fn seam(value: f32, width: f32, aa: f32) -> f32 {
 
 @fragment
 fn fs_world(input: WorldOutput) -> @location(0) vec4<f32> {
-    if input.surface == 0u {
+    if input.surface == 12u {
         return input.color;
     }
     if input.surface == 10u {
@@ -54,14 +56,18 @@ fn fs_world(input: WorldOutput) -> @location(0) vec4<f32> {
     }
     let across = dpdx(input.world);
     let vertical = dpdy(input.world);
-    let normal = abs(cross(across, vertical));
+    let view = normalize(input.to_eye);
+    let raw = normalize(cross(across, vertical));
+    let n = select(-raw, raw, dot(view, raw) > 0.0);
+    let normal = abs(n);
     let width = max(0.001, max(length(across), length(vertical)));
     let uv = select(select(input.world.xy, input.world.zy, normal.x > normal.z),
         input.world.xz, normal.y >= max(normal.x, normal.z));
     let grain = (noise_at(floor(uv * 69.0)) - 0.5) * (1.0 - smoothstep(0.004, 0.018, width));
     let grime = soft_noise(uv * 2.4) - 0.5;
     let haze = vec3<f32>(0.66, 0.66, 0.59);
-    var shade = 1.0 + grain * 0.14;
+    var shade = 1.0 + grain * 0.10;
+    var base = input.color.rgb;
     switch input.surface {
         case 1u: {
             shade += grime * 0.32 - max(seam(uv.x * 0.46, 0.009, width * 0.46),
@@ -73,8 +79,8 @@ fn fs_world(input: WorldOutput) -> @location(0) vec4<f32> {
             let variation = (noise_at(floor(brick)) - 0.5) * 0.34 * (1.0 - smoothstep(0.02, 0.14, width));
             let brick_color = input.color.rgb * (shade + variation + grime * 0.19);
             let mortar_color = vec3<f32>(0.38, 0.30, 0.23) * (0.85 + grime * 0.25);
-            return vec4<f32>(mix(mix(brick_color, mortar_color, mortar), haze,
-                smoothstep(17.0, 105.0, 1.0 / input.position.w) * 0.68), 1.0);
+            base = mix(brick_color, mortar_color, mortar);
+            shade = 1.0;
         }
         case 3u: {
             let ribs = (cos(uv.x * 42.0) - 0.12 * cos(uv.x * 84.0)) * (1.0 - smoothstep(0.018, 0.085, width));
@@ -110,8 +116,31 @@ fn fs_world(input: WorldOutput) -> @location(0) vec4<f32> {
         }
         default: {}
     }
-    let fog = smoothstep(17.0, 105.0, 1.0 / input.position.w) * 0.68;
-    return vec4<f32>(mix(input.color.rgb * shade, haze, fog), input.color.a);
+    let metal = input.surface == 3u || input.surface == 6u || input.surface == 11u;
+    let wet = select(0.0, smoothstep(0.42,0.68,soft_noise(uv * vec2<f32>(0.41,0.79))),
+        input.surface == 8u && n.y > 0.9);
+    // Exposed coatings wear faster near the ground. Filter fine flecks at distance.
+    if metal && abs(n.y) < 0.2 {
+        let wear = (1.0 - smoothstep(0.0,0.9,input.world.y)) * smoothstep(0.12,0.44,grime + grain*0.22);
+        base = mix(base,vec3<f32>(0.38,0.20,0.095),wear * 0.53);
+    }
+    let rough = clamp(select(0.85,0.37,metal) + grime * 0.12 - wet * 0.58, 0.18, 0.99);
+    let sun = normalize(vec3<f32>(-0.53,0.80,0.42));
+    let bent = normalize(n + vec3<f32>(grime, grain, -grime) * 0.075 * rough);
+    let diffuse = max(dot(bent,sun),0.0) * input.color.a;
+    let sky = vec3<f32>(0.51,0.59,0.72) * (0.92 + 0.21 * n.y);
+    let ambient = sky + vec3<f32>(0.17,0.128,0.068) * (1.0 - n.y);
+    let reflected = reflect(-view,bent);
+    let env = mix(vec3<f32>(0.20,0.16,0.12), vec3<f32>(0.49,0.64,0.76),
+        smoothstep(-0.15,0.5,reflected.y));
+    let gloss = 1.0 - rough;
+    let fresnel = pow(1.0 - clamp(dot(view,bent),0.0,1.0),4.0);
+    let highlight = pow(max(dot(reflected,sun),0.0),mix(7.0,105.0,gloss)) * diffuse;
+    let contact = 1.0 - 0.32 * (1.0 - smoothstep(0.0, 0.58, input.world.y)) * (1.0 - abs(n.y));
+    let lit = base * shade * contact * (ambient + vec3<f32>(0.57,0.49,0.38) * diffuse) * (1.0 - wet*0.24)
+        + gloss * (env * (0.09 + fresnel*0.43) + vec3<f32>(0.75,0.65,0.51) * highlight);
+    let fog = smoothstep(22.0, 110.0, 1.0 / input.position.w) * 0.57;
+    return vec4<f32>(mix(lit, haze, fog), 1.0);
 }
 
 @vertex

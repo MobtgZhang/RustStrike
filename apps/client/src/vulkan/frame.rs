@@ -302,7 +302,13 @@ impl Frame {
         count: u32,
         first: u32,
     ) {
-        let matrix = transform.to_cols_array();
+        let mut matrix = [0_f32; 20];
+        matrix[..16].copy_from_slice(&transform.to_cols_array());
+        // Perspective projection maps the optical center to (0,0,z,0).
+        if transform != HUD_TRANSFORM {
+            let eye = transform.inverse().z_axis;
+            matrix[16..].copy_from_slice(&(eye / eye.w).to_array());
+        }
         unsafe {
             self.device
                 .cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::GRAPHICS, pipeline);

@@ -88,8 +88,44 @@ impl Swapchain {
                 .queue_family_indices(&families);
         }
 
-        let pipelines = Pipelines::new(&context.device, format.format, context.depth_format)?;
-        let targets = Targets::new(instance, context, &info, pipelines.render_pass)?;
+        let requested = std::env::var("RUSTSTRIKE_MSAA").unwrap_or_default();
+        let wanted = match requested.as_str() {
+            "4" => vk::SampleCountFlags::TYPE_4,
+            "2" => vk::SampleCountFlags::TYPE_2,
+            _ => vk::SampleCountFlags::TYPE_1,
+        };
+        let supported = |format, usage| {
+            unsafe {
+                instance
+                    .instance
+                    .get_physical_device_image_format_properties(
+                        context.physical_device,
+                        format,
+                        vk::ImageType::TYPE_2D,
+                        vk::ImageTiling::OPTIMAL,
+                        usage,
+                        vk::ImageCreateFlags::empty(),
+                    )
+            }
+            .is_ok_and(|props| props.sample_counts.contains(wanted))
+        };
+        let samples = if supported(format.format, vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            && supported(
+                context.depth_format,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            ) {
+            wanted
+        } else {
+            vk::SampleCountFlags::TYPE_1
+        };
+        log::info!("Vulkan samples per pixel {}", samples.as_raw());
+        let pipelines = Pipelines::new(
+            &context.device,
+            format.format,
+            context.depth_format,
+            samples,
+        )?;
+        let targets = Targets::new(instance, context, &info, pipelines.render_pass, samples)?;
         Ok(Some(Self {
             targets,
             pipelines,
@@ -103,7 +139,8 @@ pub(super) struct Targets {
     pub(super) api: khr::swapchain::Device,
     pub(super) handle: vk::SwapchainKHR,
     pub(super) images: Vec<PresentImage>,
-    depth: DepthImage,
+    depth: Attachment,
+    color: Option<Attachment>,
 }
 
 impl Targets {
@@ -112,6 +149,7 @@ impl Targets {
         context: &DeviceContext,
         info: &vk::SwapchainCreateInfoKHR<'_>,
         render_pass: vk::RenderPass,
+        samples: vk::SampleCountFlags,
     ) -> Result<Self> {
         let extent = info.image_extent;
         let device = &context.device;
@@ -119,7 +157,10 @@ impl Targets {
             api: khr::swapchain::Device::new(&instance.instance, device),
             handle: vk::SwapchainKHR::null(),
             images: Vec::new(),
-            depth: DepthImage::new(context, extent)?,
+            depth: Attachment::new(context, extent, samples, None)?,
+            color: (samples != vk::SampleCountFlags::TYPE_1)
+                .then(|| Attachment::new(context, extent, samples, Some(info.image_format)))
+                .transpose()?,
         };
         targets.handle = unsafe { targets.api.create_swapchain(info, None) }
             .context("create Vulkan swapchain")?;
@@ -129,7 +170,11 @@ impl Targets {
         for image in images {
             let mut target =
                 PresentImage::new(device, image, info.image_format, context.present_fences)?;
-            let views = [target.view, targets.depth.view];
+            let views = if let Some(color) = &targets.color {
+                vec![color.view, targets.depth.view, target.view]
+            } else {
+                vec![target.view, targets.depth.view]
+            };
             let info = vk::FramebufferCreateInfo::default()
                 .render_pass(render_pass)
                 .attachments(&views)
@@ -248,15 +293,20 @@ impl Drop for PresentImage {
     }
 }
 
-struct DepthImage {
+struct Attachment {
     device: ash::Device,
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
 }
 
-impl DepthImage {
-    fn new(context: &DeviceContext, extent: vk::Extent2D) -> Result<Self> {
+impl Attachment {
+    fn new(
+        context: &DeviceContext,
+        extent: vk::Extent2D,
+        samples: vk::SampleCountFlags,
+        color: Option<vk::Format>,
+    ) -> Result<Self> {
         let device = &context.device;
         let mut depth = Self {
             device: device.clone(),
@@ -264,7 +314,7 @@ impl DepthImage {
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),
         };
-        let format = context.depth_format;
+        let format = color.unwrap_or(context.depth_format);
         let image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
@@ -275,13 +325,17 @@ impl DepthImage {
             })
             .mip_levels(1)
             .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
+            .samples(samples)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+            .usage(if color.is_some() {
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+            } else {
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            })
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         depth.image = unsafe { device.create_image(&image_info, None) }
-            .context("create Vulkan depth image")?;
+            .context("create Vulkan attachment image")?;
         let requirements = unsafe { device.get_image_memory_requirements(depth.image) };
         let (index, _) = context.memory_type(
             requirements.memory_type_bits,
@@ -292,10 +346,14 @@ impl DepthImage {
             .allocation_size(requirements.size)
             .memory_type_index(index);
         depth.memory = unsafe { device.allocate_memory(&allocation, None) }
-            .context("allocate Vulkan depth memory")?;
+            .context("allocate Vulkan attachment memory")?;
         unsafe { device.bind_image_memory(depth.image, depth.memory, 0) }
-            .context("bind Vulkan depth memory")?;
-        let mut aspect = vk::ImageAspectFlags::DEPTH;
+            .context("bind Vulkan attachment memory")?;
+        let mut aspect = if color.is_some() {
+            vk::ImageAspectFlags::COLOR
+        } else {
+            vk::ImageAspectFlags::DEPTH
+        };
         if format == vk::Format::D24_UNORM_S8_UINT {
             aspect |= vk::ImageAspectFlags::STENCIL;
         }
@@ -304,7 +362,7 @@ impl DepthImage {
     }
 }
 
-impl Drop for DepthImage {
+impl Drop for Attachment {
     fn drop(&mut self) {
         unsafe {
             self.device.destroy_image_view(self.view, None);

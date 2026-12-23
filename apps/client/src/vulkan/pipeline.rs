@@ -7,6 +7,7 @@ use super::Vertex;
 
 pub(super) struct Pipelines {
     device: ash::Device,
+    samples: vk::SampleCountFlags,
     pub(super) render_pass: vk::RenderPass,
     pub(super) layout: vk::PipelineLayout,
     pub(super) world: vk::Pipeline,
@@ -18,18 +19,20 @@ impl Pipelines {
         device: &ash::Device,
         color_format: vk::Format,
         depth_format: vk::Format,
+        samples: vk::SampleCountFlags,
     ) -> Result<Self> {
         let mut pipelines = Self {
+            samples,
             device: device.clone(),
             render_pass: vk::RenderPass::null(),
             layout: vk::PipelineLayout::null(),
             world: vk::Pipeline::null(),
             hud: vk::Pipeline::null(),
         };
-        pipelines.render_pass = create_render_pass(device, color_format, depth_format)?;
+        pipelines.render_pass = create_render_pass(device, color_format, depth_format, samples)?;
         let push_constants = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX)
-            .size(size_of::<[f32; 16]>() as u32)];
+            .size(size_of::<[f32; 20]>() as u32)];
         let layout_info =
             vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_constants);
         pipelines.layout = unsafe { device.create_pipeline_layout(&layout_info, None) }
@@ -106,14 +109,14 @@ impl Pipelines {
             .polygon_mode(vk::PolygonMode::FILL)
             .cull_mode(vk::CullModeFlags::NONE)
             .line_width(1.0);
-        let samples = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let samples =
+            vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(self.samples);
         let depth = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(depth_test)
             .depth_write_enable(depth_test)
             .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
         let blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(!depth_test)
+            .blend_enable(true)
             .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .color_blend_op(vk::BlendOp::ADD)
@@ -170,11 +173,12 @@ fn create_render_pass(
     device: &ash::Device,
     color_format: vk::Format,
     depth_format: vk::Format,
+    samples: vk::SampleCountFlags,
 ) -> Result<vk::RenderPass> {
-    let attachments = [
+    let mut attachments = vec![
         vk::AttachmentDescription::default()
             .format(color_format)
-            .samples(vk::SampleCountFlags::TYPE_1)
+            .samples(samples)
             .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::STORE)
             .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
@@ -183,7 +187,7 @@ fn create_render_pass(
             .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
         vk::AttachmentDescription::default()
             .format(depth_format)
-            .samples(vk::SampleCountFlags::TYPE_1)
+            .samples(samples)
             .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::DONT_CARE)
             .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
@@ -197,10 +201,25 @@ fn create_render_pass(
     let depth = vk::AttachmentReference::default()
         .attachment(1)
         .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-    let subpasses = [vk::SubpassDescription::default()
+    let resolve = [vk::AttachmentReference::default()
+        .attachment(2)
+        .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+    let mut subpass = vk::SubpassDescription::default()
         .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
         .color_attachments(&color)
-        .depth_stencil_attachment(&depth)];
+        .depth_stencil_attachment(&depth);
+    if samples != vk::SampleCountFlags::TYPE_1 {
+        attachments.push(
+            attachments[0]
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::DONT_CARE),
+        );
+        attachments[0] = attachments[0]
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        subpass = subpass.resolve_attachments(&resolve);
+    }
+    let subpasses = [subpass];
     let stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
         | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
         | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
